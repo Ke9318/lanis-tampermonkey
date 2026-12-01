@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         lanis
 // @namespace    lanis
-// @version      1.16.191-stable
+// @version      1.16.192-stable
 // @description  성장 기능은 현재 게임 탭에서 사용자가 하나씩 직접 호출하고, 전투/일일 기능과 실행 권한을 분리한 통합 패널.
 // @match        https://lanis.me/*
 // @noframes
@@ -13,7 +13,7 @@
 // GENERATED FILE — DO NOT EDIT. Authoritative sources: src/normal/* and src/boss/*.js.
 // Compatibility artifact only. Production update authority is Operator/Bridge local approved releases.
 
-// Ranis Shared Core 1.3.196
+// Ranis Shared Core 1.3.200
 // GENERATED FILE — DO NOT EDIT. Authoritative sources: src/normal/* and src/boss/*.js.
 (function (global) {
   'use strict';
@@ -21,13 +21,13 @@
   global.__lanisSharedCoreBootstrap = function (options = {}) {
     if (global.__lanisSharedCoreAdapter) {
       if (options.mode !== 'headless') {
-        global.__lanisSharedCoreOptions = Object.freeze({ mode: 'manual', version: '1.3.196' });
+        global.__lanisSharedCoreOptions = Object.freeze({ mode: 'manual', version: '1.3.200' });
         global.__mountLanisUnifiedPanel?.();
         global.__mountLanisBossTool?.();
       }
       return global.__lanisSharedCoreAdapter;
     }
-    global.__lanisSharedCoreOptions = Object.freeze({ mode: options.mode === 'headless' ? 'headless' : 'manual', version: '1.3.196' });
+    global.__lanisSharedCoreOptions = Object.freeze({ mode: options.mode === 'headless' ? 'headless' : 'manual', version: '1.3.200' });
 (function () {
   'use strict';
 
@@ -247,11 +247,17 @@
     return dialogs.length === 1 ? dialogs[0] : null;
   };
   // 인벤토리 행의 보유 수량: 둘째 칸 "76"(또는 "x76"·"76개"), 없으면 첫 칸 꼬리 "x76". 꼬리도 없고 둘째 칸도 못 읽으면 null.
+  // ⚠ 2026-11-21 앙마 기름 "보유 1,010 → 99"(실제 10 → 9): 실화면 행은
+  // <td><p>장비용 기름<span>x10</span></p></td><td>10</td><td><button>사용</button></td>라서 행 전체 글자는
+  // "장비용 기름x1010사용"이다. 수는 칸마다 따로 읽고, 둘째 칸과 첫 칸 꼬리가 둘 다 있는데 다르면 모르는 것이라 null.
   Core.inventoryRowCount = function (tr) {
     const cells = tr && typeof tr.querySelectorAll === 'function' ? [...tr.querySelectorAll('td')] : [];
     const second = Core.normalizeItemName(cells[1] ? cells[1].textContent : '');
-    const match = second.match(/^x?\s*([\d,]+)\s*개?$/) || Core.normalizeItemName(cells[0] ? cells[0].textContent : '').match(/[x×]\s*([\d,]+)$/);
-    return match ? Number(match[1].replace(/,/g, '')) : null;
+    const toCount = (match) => (match ? Number(match[1].replace(/,/g, '')) : null);
+    const cell = toCount(second.match(/^x?\s*([\d,]+)\s*개?$/));
+    const tail = toCount(Core.normalizeItemName(cells[0] ? cells[0].textContent : '').match(/[x×]\s*([\d,]+)$/));
+    if (cell !== null && tail !== null && cell !== tail) return null;
+    return cell !== null ? cell : tail;
   };
   // 지금 화면 목록에서 그 이름(귀속본 포함) 행들의 보유 수량 합. 목록이 안 보이거나 수량을 못 읽으면 null.
   Core.visibleItemCount = function (itemName) {
@@ -304,6 +310,56 @@
   // 소모품 목록이 "전체" 분류인지 확인한다(11/17 화면: [aria-label="소모품 분류"] 묶음, 눌림=aria-pressed, 실화면
   // 11/18 이라 9310에서 "전체" 기본 눌림 확인). 다른 분류가 눌려 있으면 "전체"를 누르고 다시 확인한다. 묶음이나
   // "전체"를 찾지 못하거나 켜졌는지 확인하지 못하면, 목록에 없다는 판단을 믿을 수 없으므로 멈춘다.
+  // 2026-11-30 r38 (11/29 게임 패치 "인벤토리 화면이 개편되었습니다"): 보유 아이템이 표(tr/td)가 아니라 카드
+  // (div[role=button][data-item-id], 이름 .item-card-name, 줄 버튼 aria-label "<이름> 사용")로 바뀌었다(분류 묶음
+  // [aria-label="소모품 분류"]는 그대로, 11/30 01:0x 소모품 탭 확인; 번들 Inventory-BCnhOdK4·useItemBrowser-kysF3D2_·ItemCard-T9AUIyYB). 표를 전제로
+  // 한 사용 흐름은 카드 화면에서 행을 못 찾아 "없음 = 할 일 없음/완료"로 넘어가거나(상자·금화 주머니·단풍 토큰) "없음 =
+  // 사거나 만든다"(속성의 돌·장비용 기름) 쪽으로 갈 수 있다. 카드 화면이 보이면 아무것도 누르지 않고 멈춘다(사용자 11/30
+  // 00:48 "예전처럼 막 눌러서 이상한 아이템 다 쓰지 말고"). 새 화면용 흐름은 화면을 확인한 뒤 따로 만든다.
+  Core.INVENTORY_LAYOUT_CHANGED = 'INVENTORY_LAYOUT_CHANGED';
+  Core.inventoryLayout = function () {
+    if (typeof location !== 'undefined' && location.pathname && location.pathname.replace(/\/$/, '') !== '/inventory') return null;
+    const all = (selector) => Core.gameElements(selector) || [];
+    if (all('[data-item-id], [role="tablist"][aria-label="아이템 종류"]').some((el) => Core.isElementVisible(el))) return 'cards';
+    if (all('tr').some((tr) => typeof tr.querySelector === 'function' && tr.querySelector('td') && Core.isElementVisible(tr))) return 'table';
+    return null;
+  };
+  Core.assertTableInventoryLayout = async function (purpose, shouldCancel = Core.defaultShouldCancel) {
+    // 검토(11/30): 예전 표 화면이 확인될 때만 진행한다. 카드 화면·확인 못 함(느린 화면·표지 바뀜·취소)·이전 화면의 표가
+    // 남은 경우(경로가 /inventory가 아님)는 모두 멈춘다 — 단풍 토큰처럼 뒤에 다른 확인이 없는 흐름이 "없음 = 완료"로 가지 않게.
+    const layout = await Core.waitFor(() => Core.inventoryLayout(), 6000, 200, shouldCancel);
+    if (layout !== 'table') {
+      const why = layout === 'cards' ? '인벤토리 화면이 바뀌어(11/29 패치, 카드형)' : '인벤토리 화면 모양을 확인하지 못해';
+      const error = new Error(`${why} "${purpose}" 자동 사용을 멈춥니다 - 아무것도 쓰거나 사거나 만들지 않음 (${Core.INVENTORY_LAYOUT_CHANGED})`);
+      error.code = Core.INVENTORY_LAYOUT_CHANGED;
+      throw error;
+    }
+    return layout;
+  };
+
+  // 2026-11-30 r40 (11/30 07:06 룰루비데 던전: 보상 상자가 INVENTORY_LAYOUT_CHANGED로 막힌 것이 사건 멈춤 → 관문 HOLD):
+  // 이 막힘은 아무것도 쓰지 않고 멈춘 것이라 Daily 단계 실패가 아니라 경고다. 막힘인지 이 함수 하나로 본다.
+  // 코드(code·causeCode·moduleResult)가 INVENTORY_LAYOUT_CHANGED이거나, 다른 실패 코드가 붙지 않은 오류의 문구가
+  // "(INVENTORY_LAYOUT_CHANGED)"로 끝날 때만 참. 여러 실패를 묶은 오류(inventoryLayoutStop === false)·다른 코드는 거짓.
+  Core.INVENTORY_LAYOUT_WRAPPER_CODES = ['AUTO_HUNT_OIL_RECOVERY_FAILED', 'QUEST_BATTLE_OIL_RECOVERY_FAILED'];
+  // 한 결과를 감싼 오류(moduleResult·result, 예: 심층던전 DEEP_DUNGEON_CORE_FAILED)는 안쪽도 본다(3겹까지).
+  Core.isInventoryLayoutStop = function (value, depth = 0) {
+    const code = Core.INVENTORY_LAYOUT_CHANGED;
+    const endsWithCode = (text) => String(text || '').trim().endsWith(`(${code})`);
+    if (!value) return false;
+    if (typeof value === 'string') return endsWithCode(value);
+    if (typeof value !== 'object' || value.inventoryLayoutStop === false) return false;
+    if (value.code === code || value.causeCode === code) return true;
+    if (depth < 3) {
+      for (const key of ['moduleResult', 'result']) {
+        const inner = value[key];
+        if (inner && typeof inner === 'object' && Core.isInventoryLayoutStop(inner, depth + 1)) return true;
+      }
+    }
+    if (value.code && !Core.INVENTORY_LAYOUT_WRAPPER_CODES.includes(value.code)) return false;
+    return endsWithCode(value.message || value.detail);
+  };
+
   Core.ensureConsumableCategoryAll = async function (purpose, shouldCancel = Core.defaultShouldCancel) {
     const allButton = () => {
       const group = Core.gameElements('[aria-label="소모품 분류"]').find((el) => Core.isElementVisible(el));
@@ -348,6 +404,16 @@
   };
   // 창 문구 "<이름>을/를 사용하시겠습니까?"의 이름이 itemName(또는 귀속본)과 정확히 같은지. 문구 요소는 창 안에서
   // 글자가 "…사용하시겠습니까"로 끝나는 가장 작은 요소다(게임 공용 확인창 ff / ItemUseDialog의 <strong>이름</strong>을 사용…).
+  // 2026-11-30 r38: 게임 공용 수량 창(번들 ItemUseDialog-MSseetxW)의 확정 버튼은 보유가 2개 이상이면 "<N>개 사용", 아니면
+  // "사용"이다. 넣은 수량 N과 글자가 정확히 같은 버튼 하나만 고른다(수량을 모르면 "사용"만). 둘 이상이거나 없으면 null.
+  Core.findUseConfirmButton = function (dialog, quantity = null) {
+    if (!dialog || typeof dialog.querySelectorAll !== 'function') return null;
+    const labels = ['사용'];
+    if (Number.isInteger(quantity) && quantity >= 1) labels.push(`${quantity.toLocaleString('en-US')}개 사용`);
+    const found = [...dialog.querySelectorAll('button')].filter((button) => labels.includes(String(button.textContent || '').trim()) && !button.disabled);
+    return found.length === 1 ? found[0] : null;
+  };
+
   Core.dialogAsksToUse = function (dialog, itemName) {
     if (!dialog || typeof dialog.querySelectorAll !== 'function') return false;
     const pattern = /^(.+?)\s*(?:을|를|을\(를\))\s*사용하시겠습니까\??$/;
@@ -510,6 +576,8 @@
       shouldCancel = Core.defaultShouldCancel,
       afterCheck = null,
       afterTimeout = 8000,
+      // 2026-11-24 r30: a component that ignores el.click() gets the full pointer sequence instead
+      realClick = false,
     } = {}
   ) {
     const startedAt = Date.now();
@@ -527,7 +595,8 @@
       el = Core.resolveClickable(target);   // 기다리는 사이 다시 그려졌을 수 있다: 누르는 순간 다시 찾는다
       if (!usable(el)) return false;
     }
-    el.click();
+    if (realClick) Core.dispatchRealClick(el);
+    else el.click();
     if (afterMax > 0) await Core.humanDelay(afterMin, afterMax);
     if (afterCheck) {
       const confirmed = await Core.waitFor(afterCheck, afterTimeout, 200, shouldCancel);
@@ -970,6 +1039,9 @@
     if (shouldCancel()) throw new Error('사용자가 보상 상자 실행을 정지했습니다.');
     await Core.goToCharacterPage('인벤토리', '/inventory');
     if (shouldCancel()) throw new Error('사용자가 보상 상자 실행을 정지했습니다.');
+    // r45: 카드형 화면이면 카드 흐름(정확한 이름·버튼·창, 수량 감소 확인). 예전 표 화면은 그대로.
+    if ((await Core.waitFor(() => Core.inventoryLayout(), 6000, 200, shouldCancel)) === 'cards') return Core.useAllRewardBoxesOnCards(moduleId, shouldCancel);
+    await Core.assertTableInventoryLayout('보상 상자', shouldCancel);
     const consumableTab = await Core.waitFor(
       () => Core.gameElements('[role="tab"], button').find(
         (el) => el.textContent.trim() === '소모품' && Core.isElementVisible(el)
@@ -1204,6 +1276,7 @@
   // 페이지네이션까지 뒤진다. 못 찾으면 null.
   Core.findElementStoneUseButton = async function (targetElement) {
     const stoneName = `${targetElement}의 돌`;
+    await Core.assertTableInventoryLayout(stoneName);
     const consumableTab = await Core.waitFor(
       () =>
         Core.gameElements('[role="tab"], button').find(
@@ -1253,9 +1326,427 @@
     return useButton;
   };
 
+  // 2026-11-30 r39 (사용자 11/30 00:52 "문제되기전에 미리 수정해"): 11/29 패치 카드형 인벤토리에서 속성의 돌을 쓴다.
+  // 실화면(11/30 06:24 야근시러 9302, 소모품 탭·"번개의 돌 사용"을 눌러 창만 보고 취소, 돌 8개 그대로) 확인:
+  //   카드 = [data-item-id][role=button], 이름 = .item-card-name p "번개의 돌", 수량 = <div><span>8</span>개</div>,
+  //   사용 버튼 = button "사용" aria-label "번개의 돌 사용", 확인창 = [role=dialog] 제목 "아이템 사용",
+  //   문구 <p>"번개의 돌을 사용하시겠습니까?"</p>, 버튼 취소·확인, 수량 칸 없음(번들 Inventory-BCnhOdK4 ee(): 속성의 돌은
+  //   수량 창이 아니라 공용 확인창 → 1개 사용).
+  // 이름은 카드 이름과 정확히 같을 때만(포함 일치 X), 버튼은 aria-label "<이름> 사용"과 정확히 같을 때만 누른다.
+  // 돌이 없거나 화면을 확인하지 못하면 사지도 쓰지도 않고 멈춘다(새 화면의 상점 구매는 아직 확인 전).
+  Core.visibleInventoryCards = function () {
+    return (Core.gameElements('[data-item-id]') || []).filter((el) => Core.isElementVisible(el) &&
+      !(typeof el.closest === 'function' && el.closest('[role="dialog"]')));
+  };
+  Core.inventoryCardItemName = function (card) {
+    const names = card && typeof card.querySelectorAll === 'function' ? [...card.querySelectorAll('.item-card-name p')] : [];
+    return names.length === 1 ? Core.normalizeItemName(names[0].textContent) : '';
+  };
+  // 카드 보유 수량: 글자가 정확히 "<수>개"인 칸 하나(<div><span>8</span>개</div>). 없거나 둘 이상이면 null.
+  Core.inventoryCardCount = function (card) {
+    if (!card || typeof card.querySelectorAll !== 'function') return null;
+    const hits = [...card.querySelectorAll('div')].filter((el) => /^[\d,]+\s*개$/.test(Core.normalizeItemName(el.textContent)));
+    if (hits.length !== 1) return null;
+    const value = Number(Core.normalizeItemName(hits[0].textContent).replace(/개$/, '').replace(/[,\s]/g, ''));
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  };
+  // 지금 보이는 카드 가운데 이름이 정확히 itemName인 카드들의 보유 합. 카드가 하나도 안 보이거나 수량을 못 읽으면 null.
+  Core.visibleCardItemCount = function (itemName) {
+    const cards = Core.visibleInventoryCards();
+    if (!cards.length) return null;
+    const wanted = Core.normalizeItemName(itemName);
+    let total = 0;
+    for (const card of cards) {
+      if (Core.inventoryCardItemName(card) !== wanted) continue;
+      const count = Core.inventoryCardCount(card);
+      if (count === null) return null;
+      total += count;
+    }
+    return total;
+  };
+  // 카드형 인벤토리의 소모품 탭 + 분류 "전체" + 카드가 그려짐 + 1페이지. 하나라도 확인하지 못하면 멈춘다.
+  Core.openCardInventoryConsumables = async function (purpose, shouldCancel = Core.defaultShouldCancel) {
+    const consumableTab = () => {
+      const lists = (Core.gameElements('[role="tablist"][aria-label="아이템 종류"]') || []).filter((el) => Core.isElementVisible(el));
+      if (lists.length !== 1) return null;
+      const tabs = [...lists[0].querySelectorAll('[role="tab"]')].filter((tab) => String(tab.textContent || '').trim() === '소모품');
+      return tabs.length === 1 ? tabs[0] : null;
+    };
+    const tab = await Core.waitFor(() => consumableTab(), 8000, 200, shouldCancel);
+    if (!tab) throw new Error(`카드형 인벤토리에서 소모품 탭을 하나로 찾지 못해 "${purpose}"을 쓰지 않고 멈춥니다.`);
+    if (tab.getAttribute('aria-selected') !== 'true' &&
+      !(await Core.safeClick(() => consumableTab(), { beforeMin: 600, beforeMax: 1100, afterMin: 700, afterMax: 1300, shouldCancel }))) {
+      throw new Error(`소모품 탭을 열지 못해 "${purpose}"을 쓰지 않고 멈춥니다.`);
+    }
+    const selected = await Core.waitFor(() => (consumableTab()?.getAttribute('aria-selected') === 'true' ? true : null), 5000, 200, shouldCancel);
+    if (!selected) throw new Error(`소모품 탭이 열린 것을 확인하지 못해 "${purpose}"을 쓰지 않고 멈춥니다.`);
+    await Core.ensureConsumableCategoryAll(purpose, shouldCancel);
+    const rendered = await Core.waitFor(() => (Core.visibleInventoryCards().length ? true : null), 6000, 200, shouldCancel);
+    if (!rendered) throw new Error(`소모품 카드 목록이 6초 안에 보이지 않아 "${purpose}"을 확인하지 못했습니다 - 사지도 쓰지도 않고 멈춥니다.`);
+    await Core.goInventoryFirstPage(purpose, shouldCancel);
+    return true;
+  };
+  // 이름이 정확히 itemName인 카드의 "사용" 버튼(aria-label "<이름> 사용", 글자 "사용", 활성, 카드 안 하나). 페이지를 넘기며 찾는다.
+  // 끝 페이지까지 없으면 null. 카드는 있는데 버튼을 확정하지 못하거나 페이지 넘김을 확인하지 못하면 멈춘다.
+  Core.findCardItemUseButton = async function (itemName, shouldCancel = Core.defaultShouldCancel) {
+    const wanted = Core.normalizeItemName(itemName);
+    const currentPageLabel = () => {
+      const now = Core.gameElements('button').find((b) => /^page\s+\d+$/.test(b.getAttribute('aria-label') || '') && Core.isElementVisible(b));
+      return now ? now.getAttribute('aria-label') : null;
+    };
+    for (let page = 1; page <= 20; page++) {
+      if (shouldCancel && shouldCancel()) throw new Error(`사용자가 정지했습니다("${wanted}" 찾는 중).`);
+      const cards = Core.visibleInventoryCards().filter((card) => Core.inventoryCardItemName(card) === wanted);
+      for (const card of cards) {
+        const buttons = [...card.querySelectorAll('button')].filter((button) =>
+          button.getAttribute('aria-label') === `${wanted} 사용` && String(button.textContent || '').trim() === '사용' &&
+          Core.isElementVisible(button));
+        if (buttons.length !== 1) throw new Error(`"${wanted}" 카드의 사용 버튼을 하나로 확정하지 못했습니다(누르지 않음).`);
+        if (buttons[0].disabled || buttons[0].getAttribute('aria-disabled') === 'true') continue;
+        return { button: buttons[0], card };
+      }
+      if (cards.length) throw new Error(`"${wanted}" 카드의 사용 버튼이 비활성이라 쓰지 않고 멈춥니다.`);
+      const next = Core.gameElements('button').find((button) =>
+        button.getAttribute('aria-label') === 'Go to next page' && !button.disabled && Core.isElementVisible(button));
+      if (!next) return null;
+      const beforeLabel = currentPageLabel();
+      if (!(await Core.safeClick(next, { beforeMin: 500, beforeMax: 900, afterMin: 650, afterMax: 1100, shouldCancel }))) {
+        throw new Error(`"${wanted}" 찾는 중 다음 페이지로 넘기지 못했습니다 - 쓰지 않고 멈춥니다.`);
+      }
+      const moved = await Core.waitFor(() => {
+        const label = currentPageLabel();
+        return label && label !== beforeLabel ? true : null;
+      }, 5000, 200, shouldCancel);
+      if (!moved) throw new Error(`"${wanted}" 찾는 중 다음 페이지로 넘어간 것을 확인하지 못했습니다 - 쓰지 않고 멈춥니다.`);
+    }
+    throw new Error(`"${wanted}"을 20페이지 안에서 확인하지 못했습니다 - 쓰지 않고 멈춥니다.`);
+  };
+  // 열린 창이 정확히 하나이고 그 안에 "취소"가 하나면 누른다(확인창을 띄워 둔 채 멈추지 않게). 그 밖에는 누르지 않는다.
+  Core.cancelOnlyOpenDialog = async function () {
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter((d) =>
+      !d.closest('#lrm-panel') && !d.closest('#lrm-banner') && Core.isElementVisible(d));
+    if (dialogs.length !== 1) return false;
+    const cancel = Core.findOnlyButtonIn(dialogs[0], '취소');
+    return cancel ? Core.safeClick(cancel, { beforeMin: 300, beforeMax: 600 }) : false;
+  };
+  Core.useElementStoneOnCards = async function (targetElement, moduleId) {
+    const stoneName = `${targetElement}의 돌`;
+    await Core.openCardInventoryConsumables(stoneName);
+    let found = await Core.findCardItemUseButton(stoneName);
+    if (!found) {
+      // 2026-11-30 r44 (사용자 14:28 "아니 돌이 없으면 사서 하는거잖아"): 패치 전처럼 그 속성 마을 아이템 상점 "기타"
+      // 탭에서 정확히 그 돌 1개를 산다(상점·구매 창은 패치 전과 같음, 11/30 야근시러 실화면 "아이템 구매 확인"·보유 골드·
+      // 구매 비용·잔액·취소/구매). 산 뒤 카드형 인벤토리에서 그 돌이 1개 이상 보이는지 다시 확인하고 쓴다.
+      Core.log(moduleId, `인벤토리(카드형)에 "${stoneName}"이 없음 → 상점에서 1개 구매`);
+      await Core.buyElementStoneAtTown(targetElement, moduleId);
+      await Core.goToCharacterPage('인벤토리', '/inventory');
+      if ((await Core.waitFor(() => Core.inventoryLayout(), 6000, 200)) !== 'cards') {
+        throw new Error(`"${stoneName}" 구매 뒤 인벤토리(카드형) 화면을 확인하지 못했습니다 - 쓰지 않고 멈춥니다.`);
+      }
+      await Core.openCardInventoryConsumables(stoneName);
+      found = await Core.findCardItemUseButton(stoneName);
+      const bought = found ? Core.inventoryCardCount(found.card) : null;
+      if (!found || bought === null || bought < 1) {
+        const error = new Error(`"${stoneName}" 구매 뒤에도 인벤토리(카드형)에서 보이지 않습니다 - 쓰지 않고 멈춥니다 (ELEMENT_STONE_MISSING).`);
+        error.code = 'ELEMENT_STONE_MISSING';
+        throw error;
+      }
+      Core.log(moduleId, `"${stoneName}" 구매 확인: 인벤토리 0 → ${bought}개`);
+    }
+    const countBefore = Core.inventoryCardCount(found.card);
+    if (countBefore === null || countBefore < 1) {
+      throw new Error(`"${stoneName}" 카드의 보유 수량을 읽지 못했습니다(${countBefore === null ? '?' : countBefore}) - 쓰지 않고 멈춥니다.`);
+    }
+    const totalBefore = Core.visibleCardItemCount(stoneName);
+    if (!(await Core.safeClick(found.button, { beforeMin: 900, beforeMax: 1600 }))) {
+      throw new Error(`"${stoneName}" 사용 버튼이 클릭 직전에 사라졌습니다.`);
+    }
+    const stoneDialog = () => Core.findItemDialog('', (d) => Core.dialogAsksToUse(d, stoneName));
+    const stoneConfirm = () => {
+      const dialog = stoneDialog();
+      return dialog ? Core.findOnlyButtonIn(dialog, '확인') : null;
+    };
+    if (!(await Core.waitFor(() => stoneConfirm(), 6000))) {
+      await Core.cancelOnlyOpenDialog();
+      throw new Error(`"${stoneName}"을 사용하겠냐고 묻는 확인창을 찾지 못했습니다(누르지 않고 멈춤).`);
+    }
+    // 실화면: 속성의 돌 확인창에는 수량 칸이 없다(1개). 칸이 있거나 1이 아니면 몇 개가 쓰일지 모르므로 취소하고 멈춘다.
+    const openDialog = stoneDialog();
+    const quantity = openDialog && !openDialog.querySelectorAll('input').length ? 1 : null;
+    if (quantity !== 1) {
+      await Core.cancelOnlyOpenDialog();
+      throw new Error(`"${stoneName}" 확인창의 수량이 1이 아닙니다(수량 칸 있음) - 취소하고 멈춥니다.`);
+    }
+    if (!(await Core.safeClick(() => stoneConfirm(), { beforeMin: 700, beforeMax: 1200, afterMin: 1200, afterMax: 1800 }))) {
+      throw new Error(`"${stoneName}" 사용을 확정하지 못했습니다.`);
+    }
+    // 검토 11/30: 창이 닫히지 않았거나 수량이 그대로면 "사용 완료"라고 하지 않는다(다시 누르지 않고 멈춤). 못 읽으면(null) 호출자의 내 정보 재검증에 맡긴다.
+    if (!(await Core.waitFor(() => (stoneDialog() ? null : true), 6000, 250))) {
+      throw new Error(`"${stoneName}" 확인을 누른 뒤에도 확인창이 닫히지 않았습니다 - 다시 누르지 않고 멈춥니다.`);
+    }
+    let after = null;
+    await Core.waitFor(() => {
+      after = Core.visibleCardItemCount(stoneName);
+      return after !== null && after !== totalBefore ? true : null;
+    }, 4000, 250);
+    if (after !== null && after === totalBefore) {
+      throw new Error(`"${stoneName}" 확인을 누른 뒤에도 보유 수량이 그대로입니다(${totalBefore}) - 쓴 것을 확인하지 못해 멈춥니다.`);
+    }
+    Core.log(moduleId, `${stoneName} 1개 사용 완료(카드형 인벤토리)`);
+    Core.logItemAction(moduleId, { stage: '속성 맞추기', item: stoneName, quantity, before: totalBefore, after });
+    return true;
+  };
+
+  // ---------------- 2026-11-30 r45: 카드형 인벤토리의 보상 상자·장비용 기름 ----------------
+  // 미니세션 15:1x(사용자 뜻 "막는 게 아니라 이상한 아이템 쓰지 말고 확인하고 쓰기"): r39 속성의 돌과 같은 방식으로 다시 쓴다.
+  // 게임 번들(11/30 Inventory-BCnhOdK4·ItemUseDialog-MSseetxW·ItemNameInputDialog-BLVtccp1, 패치 뒤 그대로):
+  //   보상 상자 = 공용 수량 창 "아이템 사용 확인"(<strong>이름</strong>, 수량 칸 aria-label "사용할 개수", 기본값 = 최대(상자는 한 번에
+  //   최대 10), 확정 "<N>개 사용"/"사용"). 장비용 기름 = "장비용 기름을 바를 장비 선택" 창(탭 "무기 (N)"…, 장비 카드
+  //   [data-item-id][role=button] aria-pressed, 착용 장비가 맨 위·"착용 중" 표시, "선택") → 같은 수량 창(대상 장비, 기본 1개).
+  // 이름·버튼·창은 정확히 맞을 때만 누르고, 확정 전에 맞지 않으면 그 창의 "취소"만 누르고 경고(INVENTORY_LAYOUT_CHANGED)로
+  // 멈춘다(아무것도 쓰지 않음). 확정 뒤 수량이 줄지 않으면 오류로 멈춘다. 쓴 것은 🧾로 남긴다. 주머니·토큰 등은 그대로 막는다.
+  Core.cardUseStop = function (message) {
+    const error = new Error(`${message} - 아무것도 쓰지 않음 (${Core.INVENTORY_LAYOUT_CHANGED})`);
+    error.code = Core.INVENTORY_LAYOUT_CHANGED;
+    return error;
+  };
+  Core.isCardInventory = async function (shouldCancel = Core.defaultShouldCancel) {
+    if (location.pathname.replace(/\/$/, '') !== '/inventory') await Core.goToCharacterPage('인벤토리', '/inventory');
+    return (await Core.waitFor(() => Core.inventoryLayout(), 6000, 200, shouldCancel)) === 'cards';
+  };
+  // 예전 "보상" 필터와 같은 기준: 이름 끝 괄호를 뗀 뒤 "보상"으로 끝남(수행자의 보상 (어려움) O, 아레나 보상 상자 X).
+  Core.isRewardBoxName = function (name) {
+    let base = Core.normalizeItemName(name);
+    while (/\s*\([^()]*\)$/.test(base)) base = base.replace(/\s*\([^()]*\)$/, '').trim();
+    return /보상$/.test(base);
+  };
+  // 창 안 <strong>이 정확히 itemName인 공용 수량 창("아이템 사용 확인").
+  Core.findItemUseDialogFor = function (itemName, extraCheck = null) {
+    return Core.findItemDialog('아이템 사용 확인', (d) => {
+      const strongs = typeof d.querySelectorAll === 'function' ? [...d.querySelectorAll('strong')] : [];
+      return strongs.length === 1 && Core.sameItemName(strongs[0].textContent, itemName) && (!extraCheck || extraCheck(d));
+    });
+  };
+  // 카드 목록을 1페이지부터 넘기며 pick()이 값을 줄 때까지 본다(끝까지 없으면 null). 넘김을 확인하지 못하면 멈춘다.
+  Core.walkInventoryCardPages = async function (pick, purpose, shouldCancel = Core.defaultShouldCancel) {
+    await Core.goInventoryFirstPage(purpose, shouldCancel);
+    const currentPageLabel = () => {
+      const now = Core.gameElements('button').find((b) => /^page\s+\d+$/.test(b.getAttribute('aria-label') || '') && Core.isElementVisible(b));
+      return now ? now.getAttribute('aria-label') : null;
+    };
+    for (let page = 1; page <= 20; page++) {
+      if (shouldCancel && shouldCancel()) throw new Error(`사용자가 정지했습니다("${purpose}" 찾는 중).`);
+      const hit = pick();
+      if (hit) return hit;
+      const next = Core.gameElements('button').find((button) =>
+        button.getAttribute('aria-label') === 'Go to next page' && !button.disabled && Core.isElementVisible(button));
+      if (!next) return null;
+      const beforeLabel = currentPageLabel();
+      if (!(await Core.safeClick(next, { beforeMin: 500, beforeMax: 900, afterMin: 650, afterMax: 1100, shouldCancel }))) {
+        throw Core.cardUseStop(`"${purpose}" 찾는 중 다음 페이지로 넘기지 못했습니다`);
+      }
+      const moved = await Core.waitFor(() => {
+        const label = currentPageLabel();
+        return label && label !== beforeLabel ? true : null;
+      }, 5000, 200, shouldCancel);
+      if (!moved) throw Core.cardUseStop(`"${purpose}" 찾는 중 다음 페이지로 넘어간 것을 확인하지 못했습니다`);
+    }
+    throw Core.cardUseStop(`"${purpose}"을 20페이지 안에서 확인하지 못했습니다`);
+  };
+  // 쓴 뒤 같은 아이템(data-item-id) 카드의 수량. 카드가 없어졌으면 0, 확인하지 못하면 null.
+  // 리뷰(r45): 게임은 창을 먼저 닫고 서버에 보낸다 — 한 번만 읽으면 옛 수량을 읽을 수 있어 before와 다를 때까지 몇 번 다시 읽는다.
+  // 확정 뒤라 여기서 나는 오류는 "아무것도 쓰지 않음" 경고가 아니라 오류다.
+  Core.cardCountAfterUse = async function (itemId, purpose, shouldCancel = Core.defaultShouldCancel, before = null) {
+    try {
+      let count = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await Core.humanDelay(1200, 1600);
+        await Core.openCardInventoryConsumables(purpose, shouldCancel);
+        const card = await Core.walkInventoryCardPages(() =>
+          Core.visibleInventoryCards().find((c) => c.getAttribute('data-item-id') === itemId) || null, purpose, shouldCancel);
+        count = card ? Core.inventoryCardCount(card) : 0;
+        if (count !== null && (before === null || count !== before)) return count;
+      }
+      return count;
+    } catch (error) {
+      const hard = new Error(`"${purpose}" 확정 뒤 수량을 다시 읽지 못했습니다: ${String(error.message || error).replace(/ - 아무것도 쓰지 않음 \(INVENTORY_LAYOUT_CHANGED\)$/, '')}`);
+      hard.inventoryLayoutStop = false;
+      throw hard;
+    }
+  };
+  Core.cardUseButtonOf = function (card, name) {
+    const buttons = [...card.querySelectorAll('button')].filter((b) =>
+      b.getAttribute('aria-label') === `${name} 사용` && String(b.textContent || '').trim() === '사용' && Core.isElementVisible(b));
+    if (buttons.length !== 1) return { error: true };
+    return { button: buttons[0], enabled: !buttons[0].disabled && buttons[0].getAttribute('aria-disabled') !== 'true' };
+  };
+
+  Core.useAllRewardBoxesOnCards = async function (moduleId, shouldCancel = Core.defaultShouldCancel) {
+    const purpose = '보상 상자';
+    const maxUses = 50;
+    let used = 0;
+    let uses = 0;
+    const unusable = new Set();
+    for (; uses < maxUses; uses++) {
+      if (shouldCancel()) throw new Error('사용자가 보상 상자 실행을 정지했습니다.');
+      await Core.openCardInventoryConsumables(purpose, shouldCancel);
+      const target = await Core.walkInventoryCardPages(() => {
+        for (const card of Core.visibleInventoryCards()) {
+          const name = Core.inventoryCardItemName(card);
+          if (!name || !Core.isRewardBoxName(name)) continue;
+          const use = Core.cardUseButtonOf(card, name);
+          if (use.error) throw Core.cardUseStop(`보상 상자 "${name}" 카드의 사용 버튼을 하나로 확정하지 못했습니다`);
+          if (!use.enabled) { unusable.add(name); continue; }
+          const count = Core.inventoryCardCount(card);
+          const itemId = card.getAttribute('data-item-id');
+          if (count === null || count < 1 || !itemId) throw Core.cardUseStop(`보상 상자 "${name}" 카드의 보유 수량을 읽지 못했습니다`);
+          return { card, button: use.button, name, count, itemId };
+        }
+        return null;
+      }, purpose, shouldCancel);
+      if (!target) break;
+      if (!(await Core.safeClick(target.button, { beforeMin: 600, beforeMax: 1000, shouldCancel }))) {
+        throw Core.cardUseStop(`보상 상자 "${target.name}" 사용 버튼이 누르기 직전에 사라졌습니다`);
+      }
+      const dialog = await Core.waitFor(() => Core.findItemUseDialogFor(target.name), 6000, 200, shouldCancel);
+      if (!dialog) {
+        await Core.cancelOnlyOpenDialog();
+        throw Core.cardUseStop(`보상 상자 "${target.name}"을 묻는 "아이템 사용 확인" 창을 찾지 못했습니다`);
+      }
+      // 게임 기본값 = min(10, 보유)(번들 ItemUseDialog: 상자는 한 번에 최대 10). 정확히 그 수량일 때만 누른다.
+      const quantity = Math.min(10, target.count);
+      const confirmNow = () => {
+        const d = Core.findItemUseDialogFor(target.name);
+        return d && Core.dialogQuantity(d) === quantity ? Core.findUseConfirmButton(d, quantity) : null;
+      };
+      if (!confirmNow()) {
+        const shown = Core.dialogQuantity(dialog);
+        const cancel = Core.findOnlyButtonIn(dialog, '취소');
+        if (cancel) await Core.safeClick(cancel, { beforeMin: 300, beforeMax: 600 });
+        throw Core.cardUseStop(shown !== quantity
+          ? `보상 상자 "${target.name}" 확인창 수량(${shown === null ? '?' : shown})이 ${quantity}개(보유 ${target.count}개·한 번 최대 10개)가 아닙니다`
+          : `보상 상자 "${target.name}" 확인창의 "${quantity}개 사용"/"사용" 버튼을 하나로 확정하지 못했습니다`);
+      }
+      if (!(await Core.safeClick(confirmNow, { beforeMin: 600, beforeMax: 1100, afterMin: 900, afterMax: 1400, shouldCancel }))) {
+        await Core.cancelOnlyOpenDialog();
+        throw Core.cardUseStop(`보상 상자 "${target.name}" 확정 직전에 정지했거나 창·수량이 바뀌었습니다`);
+      }
+      if (!(await Core.waitFor(() => (Core.findItemUseDialogFor(target.name) ? null : true), 6000, 200))) {
+        throw new Error(`보상 상자 "${target.name}" 확인창이 닫히지 않았습니다 - 쓴 것을 확인하지 못해 멈춥니다.`);
+      }
+      const after = await Core.cardCountAfterUse(target.itemId, purpose, shouldCancel, target.count);
+      if (after !== target.count - quantity) {
+        const error = new Error(`보상 상자 "${target.name}" 사용 뒤 수량이 ${quantity}개 줄지 않았습니다(${target.count} → ${after === null ? '?' : after}) - 멈춥니다.`);
+        error.inventoryLayoutStop = false;
+        throw error;
+      }
+      used += quantity;
+      Core.log(moduleId, `보상 상자 사용: ${target.name} ${quantity}개 (${target.count} → ${after})`);
+      Core.logItemAction(moduleId, { stage: '보상 상자', item: target.name, quantity, before: target.count, after });
+    }
+    if (uses >= maxUses) Core.log(moduleId, `⚠ 보상 상자 ${maxUses}번 사용 상한에 닿아 여기서 멈춥니다(남은 상자는 다음 실행에).`);
+    if (unusable.size) Core.log(moduleId, `⚠ 사용할 수 없는 보상 상자(사용 버튼 비활성) ${unusable.size}종 건너뜀: ${[...unusable].join(', ')}`);
+    Core.log(moduleId, used > 0 ? `보상 상자 사용 완료: 총 ${used}개(카드형)` : '사용할 보상 상자가 없습니다.');
+    return used;
+  };
+
+  // 장비용 기름 재고(카드형): 모자라면 광산용 기름 조합은 카드형에서 아직 막혀 있어 경고로 멈춘다(조합하지 않음).
+  Core.ensureEquipmentOilStockOnCards = async function (requiredCount, moduleId, shouldCancel = Core.defaultShouldCancel) {
+    const name = Core.EQUIPMENT_OIL_NAME;
+    await Core.openCardInventoryConsumables(name, shouldCancel);
+    const card = await Core.walkInventoryCardPages(() => {
+      const cards = Core.visibleInventoryCards().filter((c) => Core.inventoryCardItemName(c) === name);
+      if (cards.length > 1) throw Core.cardUseStop(`"${name}" 카드가 한 쪽에 ${cards.length}개라 하나로 정하지 못했습니다`);
+      return cards[0] || null;
+    }, name, shouldCancel);
+    const count = card ? Core.inventoryCardCount(card) : 0;
+    if (count === null) throw Core.cardUseStop(`"${name}" 카드의 보유 수량을 읽지 못했습니다`);
+    if (count >= requiredCount) return true;
+    throw Core.cardUseStop(`"${name}"이 ${count}/${requiredCount}개로 모자랍니다 - 카드형 화면의 광산용 기름 조합은 아직 막혀 있어 조합하지 않습니다`);
+  };
+
+  Core.useEquipmentOilOnceOnCards = async function (category, moduleId, shouldCancel = Core.defaultShouldCancel) {
+    const name = Core.EQUIPMENT_OIL_NAME;
+    await Core.openCardInventoryConsumables(name, shouldCancel);
+    const found = await Core.findCardItemUseButton(name, shouldCancel).catch((error) => { throw Core.cardUseStop(error.message.replace(/ - 쓰지 않고 멈춥니다\.?$/, '')); });
+    if (!found) throw Core.cardUseStop(`"${category}"에 바를 "${name}" 카드를 찾지 못했습니다`);
+    const itemId = found.card.getAttribute('data-item-id');
+    const before = Core.inventoryCardCount(found.card);
+    if (before === null || before < 1 || !itemId) throw Core.cardUseStop(`"${name}" 카드의 보유 수량을 읽지 못했습니다`);
+    const cancelAndStop = async (dialog, message) => {
+      const cancel = dialog ? Core.findOnlyButtonIn(dialog, '취소') : null;
+      if (cancel) await Core.safeClick(cancel, { beforeMin: 300, beforeMax: 600 });
+      else await Core.cancelOnlyOpenDialog();
+      throw Core.cardUseStop(message);
+    };
+    if (!(await Core.safeClick(found.button, { beforeMin: 850, beforeMax: 1500, afterMin: 250, afterMax: 450, shouldCancel }))) {
+      throw Core.cardUseStop(`"${name}" 사용 버튼이 누르기 직전에 사라졌습니다`);
+    }
+    const picker = await Core.waitFor(() => Core.findEquipmentOilDialog(), 6000, 150, shouldCancel);
+    if (!picker) await cancelAndStop(null, `"${name}" 장비 선택창("장비용 기름을 바를 장비 선택")을 찾지 못했습니다`);
+    const selectedTab = () => {
+      const tab = Core.findEquipmentOilCategoryControl(category);
+      return tab && tab.getAttribute('aria-selected') === 'true' ? tab : null;
+    };
+    if (!selectedTab()) {
+      if (!Core.findEquipmentOilCategoryControl(category)) await cancelAndStop(picker, `장비 선택창에서 "${category}" 탭을 하나로 찾지 못했습니다`);
+      await Core.safeClick(() => Core.findEquipmentOilCategoryControl(category), { beforeMin: 500, beforeMax: 950, afterMin: 500, afterMax: 850, shouldCancel });
+      if (!(await Core.waitFor(selectedTab, 4000, 150, shouldCancel))) await cancelAndStop(Core.findEquipmentOilDialog(), `장비 선택창의 "${category}" 탭이 선택된 것을 확인하지 못했습니다`);
+    }
+    // 착용 장비는 맨 위이고 "착용 중" 표시가 붙는다. 그 표시가 붙은 카드가 정확히 하나일 때만 고른다.
+    const equippedCard = () => {
+      const dialog = Core.findEquipmentOilDialog();
+      if (!dialog) return null;
+      const cards = [...dialog.querySelectorAll('[data-item-id]')].filter((c) => Core.isElementVisible(c) && c.getAttribute('role') === 'button' &&
+        [...c.querySelectorAll('*')].some((el) => el.children.length === 0 && Core.normalizeItemName(el.textContent) === '착용 중'));
+      return cards.length === 1 ? cards[0] : null;
+    };
+    const target = await Core.waitFor(equippedCard, 4000, 150, shouldCancel);
+    if (!target) await cancelAndStop(Core.findEquipmentOilDialog(), `"${category}" 탭에서 "착용 중" 장비를 하나로 찾지 못했습니다(이미 보호가 가득이면 목록에 없음)`);
+    const targetName = Core.inventoryCardItemName(target);
+    if (target.getAttribute('aria-pressed') !== 'true') {
+      await Core.safeClick(() => equippedCard(), { beforeMin: 650, beforeMax: 1150, afterMin: 350, afterMax: 650, shouldCancel });
+      if (!(await Core.waitFor(() => (equippedCard()?.getAttribute('aria-pressed') === 'true' ? true : null), 4000, 150, shouldCancel))) {
+        await cancelAndStop(Core.findEquipmentOilDialog(), `"${category}" 착용 장비가 선택된 것을 확인하지 못했습니다`);
+      }
+    }
+    const submit = await Core.waitFor(() => Core.findEquipmentOilSubmitButton(), 4000, 150, shouldCancel);
+    if (!submit) await cancelAndStop(Core.findEquipmentOilDialog(), '장비 선택창의 "선택" 버튼을 하나로 확정하지 못했습니다');
+    if (!(await Core.safeClick(() => Core.findEquipmentOilSubmitButton(), { beforeMin: 700, beforeMax: 1200, afterMin: 250, afterMax: 450, shouldCancel }))) {
+      await cancelAndStop(Core.findEquipmentOilDialog(), '장비 선택창의 "선택"을 누르지 못했습니다');
+    }
+    const baseTarget = String(targetName || '').replace(/\s*\(\+\d+\)\s*$/, '').trim();
+    const useDialog = await Core.waitFor(() => Core.findItemUseDialogFor(name, (d) =>
+      !!baseTarget && Core.normalizeItemName(d.textContent).includes(`대상 장비: ${baseTarget}`)), 6000, 150, shouldCancel);
+    if (!useDialog) await cancelAndStop(null, `"${name}" 사용 창(대상 장비 "${baseTarget}")을 찾지 못했습니다`);
+    const quantity = Core.dialogQuantity(useDialog);
+    const confirmNow = () => {
+      const d = Core.findItemUseDialogFor(name, (x) => Core.normalizeItemName(x.textContent).includes(`대상 장비: ${baseTarget}`));
+      return d && Core.dialogQuantity(d) === 1 ? Core.findUseConfirmButton(d, 1) : null;
+    };
+    if (!confirmNow()) await cancelAndStop(useDialog, quantity === 1 ? `"${name}" 사용 창의 "1개 사용"/"사용" 버튼을 하나로 확정하지 못했습니다` : `"${name}" 사용 수량이 1이 아닙니다(${quantity === null ? '?' : quantity})`);
+    if (!(await Core.safeClick(confirmNow, { beforeMin: 500, beforeMax: 900, afterMin: 600, afterMax: 1000, shouldCancel }))) {
+      await cancelAndStop(Core.findItemUseDialogFor(name), `"${name}" 확정 직전에 정지했거나 창·수량이 바뀌었습니다`);
+    }
+    if (!(await Core.waitFor(() => (Core.findItemUseDialogFor(name) ? null : true), 6000, 200))) {
+      throw new Error(`"${name}" 사용 창이 닫히지 않았습니다 - 바른 것을 확인하지 못해 멈춥니다.`);
+    }
+    const after = await Core.cardCountAfterUse(itemId, name, shouldCancel, before);
+    if (after !== before - 1) {
+      const error = new Error(`"${category}" 장비용 기름 사용 뒤 수량이 1개 줄지 않았습니다(${before} → ${after === null ? '?' : after}) - 멈춥니다.`);
+      error.inventoryLayoutStop = false;
+      throw error;
+    }
+    Core.logItemAction(moduleId, { stage: '장비 보호(기름)', item: name, quantity: 1, before, after, extra: `${category} 착용 장비 ${targetName}` });
+    Core.log(moduleId, `장비용 기름 적용 완료(카드형): ${category} 착용 장비 ${targetName}`);
+    return true;
+  };
+
   Core.useElementStone = async function (targetElement, moduleId) {
     const stoneName = `${targetElement}의 돌`;
     await Core.goToCharacterPage('인벤토리', '/inventory');
+    // r39: 11/29 패치 카드형 화면이면 카드 흐름(상점 구매 없음). 예전 표 화면은 그대로. 둘 다 아니면 findElementStoneUseButton이 멈춘다.
+    if ((await Core.waitFor(() => Core.inventoryLayout(), 6000, 200)) === 'cards') return Core.useElementStoneOnCards(targetElement, moduleId);
 
     let useButton = await Core.findElementStoneUseButton(targetElement);
 
@@ -1560,14 +2051,23 @@
     );
     if (!arrivedShop) throw new Error('아이템 상점으로 진입하지 못했습니다.');
 
-    const otherTab = await Core.waitFor(
-      () => Core.findButtonByText('기타'),
-      8000,
-      250
-    );
+    // 2026-11-30 r44: 상점 탭은 [role="tab"](무기/방어구/장신구/기타, aria-selected). 그 탭이 정확히 하나면 그것만 누르고
+    // 선택된 것을 확인한다(11/30 야근시러 실화면). 탭 역할이 없는 예전 화면은 예전처럼 "기타" 버튼.
+    const findOtherTab = () => {
+      const tabs = Core.gameElements('[role="tab"]').filter((t) => t.textContent.trim() === '기타' && Core.isElementVisible(t));
+      if (tabs.length) return tabs.length === 1 ? tabs[0] : null;
+      return Core.findButtonByText('기타');
+    };
+    const otherTab = await Core.waitFor(findOtherTab, 8000, 250);
     if (!otherTab) throw new Error('아이템 상점 "기타" 탭을 찾지 못했습니다.');
-    if (!(await Core.safeClick(() => Core.findButtonByText('기타'), { beforeMin: 500, beforeMax: 900 }))) {
-      throw new Error('아이템 상점 "기타" 탭 클릭에 실패했습니다.');
+    if (otherTab.getAttribute('aria-selected') !== 'true') {
+      if (!(await Core.safeClick(findOtherTab, { beforeMin: 500, beforeMax: 900 }))) {
+        throw new Error('아이템 상점 "기타" 탭 클릭에 실패했습니다.');
+      }
+    }
+    if (otherTab.getAttribute('role') === 'tab' &&
+        !(await Core.waitFor(() => (findOtherTab()?.getAttribute('aria-selected') === 'true' ? true : null), 5000, 200))) {
+      throw new Error('아이템 상점 "기타" 탭이 선택된 것을 확인하지 못했습니다(구매하지 않음).');
     }
 
     // 2026-11-18(r9): 행은 이름이 정확히 그 돌인 행만, 확정은 "아이템 구매 확인" 창 안에 그 돌 이름이 적힌 창의
@@ -1592,10 +2092,26 @@
       buyDialog = Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, stoneName));
       return buyDialog ? Core.findOnlyButtonIn(buyDialog, '구매') : null;
     }, 6000, 250);
-    if (!confirmBtn) throw new Error(`"${stoneName}" 이름이 적힌 구매 확인창을 찾지 못했습니다(구매하지 않음).`);
+    if (!confirmBtn) {
+      await Core.cancelOnlyOpenDialog();   // r44: 열린 창 하나(그 구매 창)는 "취소"로 닫고 멈춘다
+      throw new Error(`"${stoneName}" 이름이 적힌 구매 확인창을 찾지 못했습니다(구매하지 않음).`);
+    }
     const { gold, cost } = Core.readShopDialogGold(buyDialog);
+    // r44 (사용자 11/30 14:28 "돌이 없으면 사서 하는거잖아"): 가격·보유 골드를 창에서 읽지 못했거나 모자라거나 "구매"가
+    // 눌리지 않는 상태면 그 창의 "취소"만 누르고 멈춘다.
+    const refuse = async (why) => {
+      const cancel = Core.findOnlyButtonIn(buyDialog, '취소');
+      if (cancel) await Core.safeClick(cancel, { beforeMin: 300, beforeMax: 600 });
+      throw new Error(`"${stoneName}" ${why} - 구매하지 않고 멈춥니다.`);
+    };
+    if (gold === null || cost === null) await refuse('구매 창에서 보유 골드·가격을 읽지 못했습니다');
+    if (cost > gold) await refuse(`골드가 모자랍니다(보유 ${Core.formatItemCount(gold)} G < 가격 ${Core.formatItemCount(cost)} G)`);
+    if (confirmBtn.disabled) await refuse('구매 버튼이 눌리지 않는 상태입니다');
     if (!(await Core.safeClick(() => confirmBtn, { beforeMin: 600, beforeMax: 1100, afterMin: 1000, afterMax: 1600 }))) {
       throw new Error(`"${stoneName}" 구매를 확정하지 못했습니다.`);
+    }
+    if (!(await Core.waitFor(() => (Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, stoneName)) ? null : true), 6000, 200))) {
+      throw new Error(`"${stoneName}" 구매 확인창이 닫히지 않았습니다 - 산 것을 확인하지 못해 멈춥니다.`);
     }
     Core.log(moduleId, `${stoneName} 상점에서 구매 완료 (${Core.ELEMENT_TO_TOWN[targetElement]})`);
     Core.logItemAction(moduleId, { stage: '속성 맞추기', action: '구매', item: stoneName, quantity: 1, holding: '골드',
@@ -1611,6 +2127,7 @@
       await Core.goToCharacterPage('인벤토리', '/inventory');
     }
     if (shouldCancel && shouldCancel()) return false;
+    await Core.assertTableInventoryLayout(Core.EQUIPMENT_OIL_NAME, shouldCancel);
 
     const findTab = () =>
       Core.gameElements('[role="tab"], button').find(
@@ -1722,17 +2239,9 @@
   };
 
   Core.readEquipmentOilCount = function (row) {
-    if (!row) return null;
-    const text = row.textContent.replace(/\s+/g, ' ');
-    const match = text.match(/장비용 기름\s*[x×]\s*([\d,]+)/);
-    if (match) return parseInt(match[1].replace(/,/g, ''), 10);
-    // 수량이 1개일 때 게임은 이름에 x1을 붙이지 않고 두 번째 셀에만
-    // "1"을 표시한다.
-    const cells = [...row.querySelectorAll('td')];
-    const countText = cells[1] ? cells[1].textContent.trim() : '';
-    return /^[\d,]+$/.test(countText)
-      ? parseInt(countText.replace(/,/g, ''), 10)
-      : null;
+    // 2026-11-21: 행 전체 글자("장비용 기름x1010사용")에서 읽어 10개가 1,010으로 찍혔다. 칸마다 따로 읽는다
+    // (수량이 1개일 때 게임은 이름에 x1을 붙이지 않고 두 번째 셀에만 "1"을 표시한다 - inventoryRowCount가 받음).
+    return row ? Core.inventoryRowCount(row) : null;
   };
 
   // 장비용 기름이 부족할 때 허용되는 유일한 제작 경로다. 같은 결과물의
@@ -1952,6 +2461,7 @@
     moduleId,
     shouldCancel = Core.defaultShouldCancel
   ) {
+    if (await Core.isCardInventory(shouldCancel)) return Core.ensureEquipmentOilStockOnCards(requiredCount, moduleId, shouldCancel);   // r45
     if (!(await Core.openInventoryConsumables(shouldCancel))) return false;
     let target = await Core.findEquipmentOilUseTarget(shouldCancel);
     let count = target ? Core.readEquipmentOilCount(target.row) : 0;
@@ -2103,6 +2613,7 @@
     if (!Core.EQUIPMENT_CATEGORIES.includes(category)) {
       throw new Error(`지원하지 않는 장비용 기름 대상입니다: ${category}`);
     }
+    if (await Core.isCardInventory(shouldCancel)) return Core.useEquipmentOilOnceOnCards(category, moduleId, shouldCancel);   // r45
     if (!(await Core.openInventoryConsumables(shouldCancel))) return false;
 
     const useTarget = await Core.findEquipmentOilUseTarget(shouldCancel);
@@ -4453,6 +4964,12 @@
       } catch (error) {
         if (shouldCancel() || error?.isUserStop) return false;
         const message = String(error?.message || error);
+        // r40: 인벤토리 화면이 바뀌어 멈춘 것(아무것도 쓰지 않음)은 실패 단계가 아니라 미완료 경고로 남긴다.
+        if (Core.isInventoryLayoutStop?.(error)) {
+          stages.push({ id, ok: true, code: Core.INVENTORY_LAYOUT_CHANGED, outcome: 'INCOMPLETE', layoutStop: true, message });
+          Core.log('preseason', `⚠ 이벤트 ${id}: 인벤토리 화면이 바뀌어 멈춤(아무것도 쓰지 않음) — 다음 단계를 계속합니다: ${message}`);
+          return true;
+        }
         stages.push({ id, ok: false, code: `AUTUMN_EVENT_${id.toUpperCase()}_FAILED`, message });
         Core.log('preseason', `⚠ 이벤트 ${id} 실패 — 다음 적용 가능한 단계를 계속합니다: ${message}`);
       }
@@ -4470,7 +4987,8 @@
     if (!(await runStage('deepArena', async () => (eventOver && await mod.confirmDeepArenaEnded() ? ENDED : mod.runAutumnDeepArenaUntilCap(shouldCancel)), (result) => endedStage(result) || ({ code: result.code, outcome: result.outcome, message: result.code === 'AUTUMN_DEEP_ARENA_TOKEN_CAP_REACHED' ? '오늘 또는 주간 단풍 토큰 한도 도달 - 전투 생략' : '가을 심층던전 아레나 완료' })))) return;
     if (eventStatus?.state !== 'ENDED' && !(await runStage('tokenUse', () => mod.useAutumnTokens(shouldCancel), (result) => ({ code: result?.usedCycles === 0 ? 'AUTUMN_TOKEN_USE_NOTHING_TO_USE' : 'AUTUMN_TOKEN_USE_COMPLETED', outcome: result?.usedCycles === 0 ? 'ALREADY_DONE' : 'SUCCESS', message: result?.usedCycles === 0 ? '사용할 단풍 토큰 없음 - 건너뜀' : '단풍 토큰 사용 완료' })))) return;
     // 상점만 열린 동안: 단풍 토큰을 전부 숙련 교본 상자로(사용자 결정 11/09).
-    const tokenUseOk = stages.some((stage) => stage.id === 'tokenUse' && stage.ok);
+    // r40 검토: 막혀서 아무것도 바꾸지 못한 토큰 단계(layoutStop)는 성공으로 보지 않는다(상점만 열린 동안 이벤트를 닫지 않게).
+    const tokenUseOk = stages.some((stage) => stage.id === 'tokenUse' && stage.ok && !stage.layoutStop);
     if (eventStatus?.state === 'SHOP_ONLY' && !(await runStage('bookShop', () => mod.buyAutumnBookBoxes(shouldCancel, { closeWhenDone: tokenUseOk }), (result) => ({ code: result.code, outcome: result.outcome, message: result.message })))) return;
 
     const failures = stages.filter((stage) => !stage.ok);
@@ -4483,6 +5001,7 @@
       return;
     }
     Core.notifyCompleted('preseason', summary);
+    if (stages.some((stage) => stage.layoutStop) && Core.moduleResults.preseason) Core.moduleResults.preseason.warning = true;
   };
 
   // ⚠ 사용자 요청(2026-08): 가을 이벤트 "단풍 토큰"을 인벤토리에서
@@ -4509,6 +5028,7 @@
     await Core.clickNavMenuExact('캐릭', '인벤토리');
     const onInventoryPage = await Core.waitFor(() => location.pathname.startsWith('/inventory'), 15000, 300, shouldCancel);
     if (!onInventoryPage) throw new Error('인벤토리 화면 진입을 확인하지 못했습니다.');
+    await Core.assertTableInventoryLayout('단풍 토큰', shouldCancel);
     await Core.humanDelay(500, 900);
 
     if (!(await Core.safeClick(() => Core.findButtonByText('소모품'), { beforeMin: 400, beforeMax: 700, afterMin: 700, afterMax: 1100, shouldCancel }))) {
@@ -4522,16 +5042,8 @@
       if (rows.length > 1) throw new Error(`단풍 토큰 행이 ${rows.length}개입니다.`);
       return rows[0] || null;
     };
-    const readTokenQuantity = (row) => {
-      if (!row) return null;
-      const text = row.textContent.replace(/\s+/g, ' ');
-      const named = text.match(/단풍 토큰\s*(?:[x×]\s*)?([\d,]+)\s*개/)
-        || text.match(/단풍 토큰\s*[x×]\s*([\d,]+)/);
-      if (named) return Number(named[1].replace(/,/g, ''));
-      const cells = [...row.querySelectorAll('td')];
-      const countText = cells[1]?.textContent.trim() || '';
-      return /^[\d,]+$/.test(countText) ? Number(countText.replace(/,/g, '')) : null;
-    };
+    // 2026-11-21: 행 전체 글자("단풍 토큰x50"+"50")에서 읽으면 5050이 된다(장비용 기름 1,010과 같은 결함). 칸마다 읽는다.
+    const readTokenQuantity = (row) => (row ? Core.inventoryRowCount(row) : null);
 
     let usedCycles = 0;
     const maxCycles = 30; // 1회당 최대 50개 * 30회 = 최대 1500개까지 대응
@@ -4658,7 +5170,7 @@
     const statusEl = document.createElement('span');
     statusEl.textContent = '대기중';
     statusEl.style.cssText = 'margin-left:4px; font-size:11px;';
-    startBtn.addEventListener('click', () => Core.startModule('preseason'));
+    startBtn.addEventListener('click', () => Core.startModule('preseason', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('preseason'));
     btnRow.append(startBtn, stopBtn);
     container.append(btnRow, statusEl);
@@ -5011,7 +5523,7 @@
     const infiniteStatusEl = document.createElement('div');
     infiniteStatusEl.textContent = '대기중';
     infiniteStatusEl.style.cssText = 'font-size:11px; color:#ccc; margin-top:5px;';
-    infiniteStartBtn.addEventListener('click', () => Core.startModule('preseasonArena'));
+    infiniteStartBtn.addEventListener('click', () => Core.startModule('preseasonArena', { manual: true }));
     infiniteStopBtn.addEventListener('click', () => Core.requestStopModule('preseasonArena'));
     infiniteBtnRow.append(infiniteStartBtn, infiniteStopBtn);
     infiniteRow.append(infiniteLabel, infiniteDescription, infiniteBtnRow, infiniteStatusEl);
@@ -6746,6 +7258,13 @@
       const runSubTask = async (name, fn) => {
         try {
           const result = await fn();
+          // r40: 인벤토리 화면 막힘(아무것도 쓰지 않음)은 실패도 "미완료"도 아닌 경고로 따로 센다.
+          if (result && typeof result === 'object' && Core.isInventoryLayoutStop?.(result)) {
+            const detail = `${result.code || Core.INVENTORY_LAYOUT_CHANGED}${result.message ? `: ${result.message}` : ''}`;
+            Core.log('daily', `⚠ [dailyQuests] "${name}" 인벤토리 화면이 바뀌어 자동 사용을 멈춤(아무것도 쓰지 않음, 경고): ${detail}`);
+            subTaskReports.push({ name, ok: true, warning: true, layoutStop: true, detail });
+            return result;
+          }
           const failed = result === false || result?.ok === false;
           const warning = !failed && !!(result && typeof result === 'object' &&
             (result.outcome === 'INCOMPLETE' || result.outcome === 'DEFERRED' || result.verified === false));
@@ -6755,6 +7274,11 @@
           subTaskReports.push({ name, ok: !failed, warning, detail });
           return result;
         } catch (e) {
+          if (Core.isInventoryLayoutStop?.(e)) {
+            Core.log('daily', `⚠ [dailyQuests] "${name}" 인벤토리 화면이 바뀌어 자동 사용을 멈춤(아무것도 쓰지 않음, 경고): ${e.message}`);
+            subTaskReports.push({ name, ok: true, warning: true, layoutStop: true, detail: e.message });
+            return false;
+          }
           Core.log('daily', `⚠ [dailyQuests] "${name}" 실패(다음 작업은 계속 진행): ${e.message}`);
           subTaskReports.push({ name, ok: false, warning: false, detail: e.message });
           return false;
@@ -6782,6 +7306,13 @@
         ));
       } else if (!questShouldCancel()) {
         Core.log('daily', '주간 퀘스트: 월~금에는 확인·보충·보상을 건너뜀');
+      }
+
+      // ⚠ 사용자 요청(2026-11-21): 풍족도가 없어져 통발 회수가 중요해졌다. 일간·주간 낚시 퀘스트가 끝난 뒤
+      // 통발을 수거하고 다시 설치한다(설치하면 낚시를 못 하므로 낚시 퀘스트보다 앞에 두지 않는다). 덧붙이는
+      // 작업이라 결과는 로그로만 남기고 이 단계의 성공·실패(결과 관문)에는 넣지 않는다.
+      if (!questShouldCancel() && typeof this.runFishingTrapStep === 'function') {
+        await this.runFishingTrapStep('daily', questShouldCancel);
       }
 
       const achievementResult = await runSubTask('업적 보상 확인', () => this.claimAchievementRewardsIfIndicated());
@@ -6814,10 +7345,24 @@
       }
 
       const failures = subTaskReports.filter((item) => !item.ok);
-      const warnings = subTaskReports.filter((item) => item.warning);
-      const exactDetails = [...failures, ...warnings].map((item) => `${item.name}=${item.detail}`).join(' / ');
+      const warnings = subTaskReports.filter((item) => item.warning && !item.layoutStop);
+      const layoutStops = subTaskReports.filter((item) => item.layoutStop);
+      const exactDetails = [...failures, ...warnings, ...layoutStops].map((item) => `${item.name}=${item.detail}`).join(' / ');
+      // r40 검토: 막힘이 있었고 실패는 없으면, 뒤따른 "미완료"(예: 기름을 못 발라 전투 숙제가 모자람)도 경고로 끝낸다(내용은 그대로 남김).
+      if (layoutStops.length && !failures.length) {
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: Core.INVENTORY_LAYOUT_CHANGED,
+          detail: `일간+주간 퀘스트 및 보상 ${subTaskReports.length}개 확인 / 인벤토리 화면 막힘 ${layoutStops.length}개(아무것도 쓰지 않음)${warnings.length ? `, 미완료 ${warnings.length}개` : ''}: ${exactDetails}` };
+      }
       if (failures.length || warnings.length) {
-        throw new Error(`일간·주간 후처리 ${failures.length}개 실패, ${warnings.length}개 미완료: ${exactDetails}`);
+        const error = new Error(`일간·주간 후처리 ${failures.length}개 실패, ${warnings.length}개 미완료: ${exactDetails}`);
+        // r28: only a sub-task failure is worth an incident stop; "미완료" alone is a normal state
+        error.incidentWorthy = failures.length > 0;
+        error.inventoryLayoutStop = false;   // r40: 다른 실패·미완료가 섞인 묶음은 막힘 경고로 보지 않는다
+        throw error;
+      }
+      if (layoutStops.length) {
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: Core.INVENTORY_LAYOUT_CHANGED,
+          detail: `일간+주간 퀘스트 및 보상 ${subTaskReports.length}개 확인 / 인벤토리 화면 막힘 ${layoutStops.length}개(아무것도 쓰지 않음): ${exactDetails}` };
       }
       return `일간+주간 퀘스트 및 보상 ${subTaskReports.length}개 확인 완료`;
     }
@@ -6839,14 +7384,20 @@
       // 같다"고 지적해서 발견함). 보스와 동일하게, 실패해도 일일 시퀀스를
       // 멈추지 않고 로그만 남긴다.
       let rewardBoxWarning = null;
+      let rewardBoxLayoutStop = false;
       try {
         await Core.useAllRewardBoxes('dungeon');
       } catch (e) {
         rewardBoxWarning = e.message;
+        rewardBoxLayoutStop = Core.isInventoryLayoutStop?.(e);
         Core.log('dungeon', `⚠ 보상 상자 자동 사용 실패(던전 완료 자체는 완료됨): ${e.message}`);
       }
+      // r28: a reward-box refusal is an item-use failure (11/18 type); with the Operator's incident
+      // stop on, it halts the Daily in place like a failed step (incidentWorthy).
+      // r40: 인벤토리 화면 막힘(아무것도 쓰지 않음)은 경고로만 끝낸다(사건 멈춤 아님).
       return rewardBoxWarning
-        ? { __dailyStepResult: true, detail: `${dungeonResult} / 보상 상자 미완료: ${rewardBoxWarning}`, warning: true }
+        ? { __dailyStepResult: true, detail: `${dungeonResult} / 보상 상자 미완료: ${rewardBoxWarning}`, warning: true,
+            incidentWorthy: !rewardBoxLayoutStop }
         : dungeonResult;
     }
     if (step === 'arena') {
@@ -6902,14 +7453,17 @@
       // 보스 처치라는 본 목표는 이미 달성된 것이므로, 여기서 에러가 나도
       // 일일 시퀀스 전체를 멈추지 않고 로그만 남긴다.
       let rewardBoxWarning = null;
+      let rewardBoxLayoutStop = false;
       try {
         await Core.useAllRewardBoxes('boss');
       } catch (e) {
         rewardBoxWarning = e.message;
+        rewardBoxLayoutStop = Core.isInventoryLayoutStop?.(e);
         Core.log('boss', `⚠ 보상 상자 자동 사용 실패(보스 처치 자체는 완료됨): ${e.message}`);
       }
       return rewardBoxWarning
-        ? { __dailyStepResult: true, detail: `${bossResult} / 보상 상자 미완료: ${rewardBoxWarning}`, warning: true }
+        ? { __dailyStepResult: true, detail: `${bossResult} / 보상 상자 미완료: ${rewardBoxWarning}`, warning: true,
+            incidentWorthy: !rewardBoxLayoutStop }
         : bossResult;
     }
     if (step === 'autohunt') {
@@ -6990,10 +7544,28 @@
           ...(failed ? { fatal: false } : {}),
         });
         Core.log('daily', `${failed || incomplete ? '⚠' : '✅'} ${label}: ${detail}`);
+        if (this.incidentStopApplies(state, step, null) &&
+            (failed || (structured && rawDetail.incidentWorthy === true))) {
+          this.recordIncidentStop(state, step, label, detail, null, false);
+          break;
+        }
       } catch (e) {
         if (this.stopRequested) break;
         const detail = e && e.message ? e.message : String(e);
-        if (this.isFatalAutoHuntOilRecoveryFailure(step, e) ||
+        if (Core.isInventoryLayoutStop?.(e)) {
+          // r40: 인벤토리 화면이 바뀌어 자동 사용을 멈춘 것(아무것도 쓰지 않음)은 단계 실패·치명 정지·사건 멈춤이 아니라
+          // 경고로 남기고 다음 단계로 간다(결과 관문은 경고로 멈추지 않는다).
+          recoveryOutcome = 'WARNING';
+          state.reports.push({ step, label, ok: true, warning: true, detail, code: Core.INVENTORY_LAYOUT_CHANGED, recoveryOutcome });
+          this.saveState(state);
+          this.emitRecoveryProgress?.('DAILY_STEP_WARNING', {
+            stepId: step,
+            index: state.index,
+            stepCount: state.steps.length,
+            reportCount: state.reports.length,
+          });
+          Core.log('daily', `⚠ ${label}: ${detail} → 아무것도 쓰지 않고 다음 작업으로 이동(경고)`);
+        } else if (this.isFatalAutoHuntOilRecoveryFailure(step, e) ||
             this.isFatalBossClearReadinessFailure?.(step, e) ||
             this.isFatalWeeklyRewardVerificationFailure?.(step, e)) {
           const failure = {
@@ -7017,18 +7589,25 @@
             fatal: true,
           });
           Core.log('daily', `⛔ ${label} 치명적 이슈: ${detail} → 일일 실행 중단`);
+          if (this.incidentStopApplies(state, step, e.code)) this.recordIncidentStop(state, step, label, detail, e.code, true);
           break;
+        } else {
+          state.reports.push({ step, label, ok: false, detail, recoveryOutcome: 'FAILED' });
+          this.saveState(state);
+          this.emitRecoveryProgress?.('DAILY_STEP_FAILED', {
+            stepId: step,
+            index: state.index,
+            stepCount: state.steps.length,
+            reportCount: state.reports.length,
+            fatal: false,
+          });
+          if (this.incidentStopApplies(state, step, e && e.code) && !(e && e.incidentWorthy === false)) {
+            Core.log('daily', `⚠ ${label} 이슈: ${detail}`);
+            this.recordIncidentStop(state, step, label, detail, e && e.code, false);
+            break;
+          }
+          Core.log('daily', `⚠ ${label} 이슈: ${detail} → 다음 작업으로 이동`);
         }
-        state.reports.push({ step, label, ok: false, detail, recoveryOutcome: 'FAILED' });
-        this.saveState(state);
-        this.emitRecoveryProgress?.('DAILY_STEP_FAILED', {
-          stepId: step,
-          index: state.index,
-          stepCount: state.steps.length,
-          reportCount: state.reports.length,
-          fatal: false,
-        });
-        Core.log('daily', `⚠ ${label} 이슈: ${detail} → 다음 작업으로 이동`);
       }
       if (this.stopRequested) break;
       const completedIndex = state.index;
@@ -7045,6 +7624,24 @@
 
     const stopped = this.stopRequested || !state.running;
     state.running = false;
+
+    // r28 (2026-11-24 user: "오류가 뜬 창 자체를 보존"): an incident stop ends the run right here.
+    // No further step, no pack/gold read (/status navigation), no banner, sound or alert, and no
+    // pending update hand-off: the page stays as the failing step left it for the Operator.
+    if (!stopped && state.incident) {
+      const result = {
+        ok: false,
+        stopped: false,
+        code: 'DAILY_INCIDENT_STOP',
+        incident: state.incident,
+        message: `사건 멈춤: ${state.incident.label} · 화면 보존`,
+        reports: state.reports.slice(),
+        activityLog: Array.isArray(Core.dailyRunLog) ? Core.dailyRunLog.slice() : [],
+        at: Date.now(),
+      };
+      Core.moduleResults.daily = result;
+      return this.finalizeRun(result, state, { preservePage: true });
+    }
 
     if (stopped) {
       const result = {
@@ -7122,6 +7719,39 @@
     return this.finalizeRun(Core.moduleResults.daily, state);
   };
 
+  // r28: the Operator's incident stop applies unless the step or code is on its ignore list (a known,
+  // accepted failure such as a boss a character still loses).
+  Modules.daily.incidentStopApplies = function (state, step, code) {
+    if (!state || state.incidentStop !== true) return false;
+    const ignore = state.incidentIgnore || {};
+    if (Array.isArray(ignore.steps) && ignore.steps.includes(step)) return false;
+    if (code && Array.isArray(ignore.codes) && ignore.codes.includes(code)) return false;
+    return true;
+  };
+
+  // r28: the failing step's facts for the Operator's incident (no value is read from the page here).
+  Modules.daily.recordIncidentStop = function (state, step, label, detail, code, fatal) {
+    let path = null;
+    try {
+      path = window.location ? window.location.pathname : null;
+    } catch (_) {
+      path = null;
+    }
+    state.incident = {
+      step,
+      label,
+      index: state.index,
+      stepCount: state.steps.length,
+      code: typeof code === 'string' && code ? code : null,
+      detail: String(detail || '').slice(0, 500),
+      fatal: fatal === true,
+      path,
+      at: Date.now(),
+    };
+    this.saveState(state);
+    Core.log('daily', `🛑 사건 멈춤 · ${label}${state.incident.code ? ` [${state.incident.code}]` : ''} · 다음 단계로 가지 않고 화면을 그대로 둠`);
+  };
+
   Modules.daily.finalizeRun = function (result, state = null) {
     // Operator 예상 행동력 계산용 종료 기록(기록 전용).
     Modules.autohunt?.recordEnergy?.('daily', '종료');
@@ -7173,7 +7803,10 @@
     // A direct-module update result can arrive while Daily owns execution.
     // Once Daily is terminal, hand the retained exact-tab activation to the
     // shared idle boundary instead of waiting for an unrelated future click.
-    Core.drainManualTerminalUpdate?.();
+    // r28: not after an incident stop - an activation may reload the preserved page.
+    // (third argument { preservePage: true }; the signature stays as it was)
+    const options = arguments.length > 2 ? arguments[2] : null;
+    if (!(options && options.preservePage === true)) Core.drainManualTerminalUpdate?.();
     return result;
   };
 
@@ -7279,6 +7912,14 @@
       steps,
       reports: [],
       startedAt: Date.now(),
+      // r28: only an Operator-managed run can ask for the incident stop
+      incidentStop: hasProvidedRecoveryObservation && options.incidentStop === true,
+      incidentIgnore: {
+        steps: Array.isArray(options.incidentIgnore?.steps)
+          ? options.incidentIgnore.steps.filter((key) => typeof key === 'string') : [],
+        codes: Array.isArray(options.incidentIgnore?.codes)
+          ? options.incidentIgnore.codes.filter((key) => typeof key === 'string') : [],
+      },
     };
     mod.lastArenaObservation = null;
     mod.comfortPackChecked = false;   // each Daily reads the comfort pack again (2026-11-05)
@@ -8294,6 +8935,32 @@
         releaseExecutionLease(leaseResult.lease.leaseId);
       }
     },
+    // 2026-11-28 r36: 거래소 팩 GOLD_SHORT 때 Operator가 부르는 증표 교환·금화 주머니 제작·사용(상자·교본 없음).
+    async runInventoryPouches(request = {}) {
+      const auth = request.authorization;
+      const authorized = !!(request.source === 'runtime-host' && auth &&
+        auth.schema === 'inventory-pouches-runtime-explicit-v1' && auth.explicit === true &&
+        auth.commandId === request.commandId && typeof auth.profileId === 'string' && auth.profileId &&
+        typeof auth.sessionId === 'string' && auth.sessionId && typeof auth.runId === 'string' && auth.runId &&
+        auth.runtimeVersion === SHARED_CORE_RUNTIME_VERSION && Number.isFinite(auth.issuedAt) &&
+        Date.now() - auth.issuedAt >= 0 && Date.now() - auth.issuedAt <= 30000);
+      if (!authorized) return { ok: false, skipped: true, code: 'EXPLICIT_AUTHORIZATION_REQUIRED' };
+      const identity = requireExpectedCharacter(request.expectedCharacter);
+      if (!identity.ok) return identity.result;
+      const leaseResult = await acquireExecutionLease({ owner: 'operator', job: 'inventory_pouches', sessionId: auth.sessionId });
+      if (!leaseResult.acquired) return { ok: false, skipped: true, code: 'ALREADY_RUNNING', existing: publicLease(leaseResult.lease), identity };
+      const shouldCancel = () => !!request.scope?.stopped;
+      try {
+        const result = await Modules.inventorycleanup.runPouches(shouldCancel);
+        if (shouldCancel() || result?.code === 'STOPPED') return { ok: true, stopped: true, code: 'STOPPED', report: result?.report || null, identity };
+        return { ...result, identity };
+      } catch (error) {
+        if (shouldCancel() || error?.isUserStop) return { ok: true, stopped: true, code: 'STOPPED', identity };
+        return { ok: false, code: 'INVENTORY_POUCHES_EXCEPTION', message: String(error?.message || error), identity };
+      } finally {
+        releaseExecutionLease(leaseResult.lease.leaseId);
+      }
+    },
     async runBoss(request = {}) {
       const auth = request.authorization;
       const authorized = !!(request.source === 'runtime-host' && auth &&
@@ -8528,7 +9195,8 @@
         : null;
       let unsubscribeStop = null;
       const loopPromise = managedAuthorized
-        ? Core.startDaily({ recoveryObservation, skipSteps: request.skipSteps })
+        ? Core.startDaily({ recoveryObservation, skipSteps: request.skipSteps,
+          incidentStop: request.incidentStop === true, incidentIgnore: request.incidentIgnore || null })
         : Core.startDaily();
       const started = !!(Core.dailyActive || Modules.daily.running);
       if (!started) {
@@ -10126,6 +10794,173 @@
     return townName;
   };
 
+  // ⚠ 사용자 요청(2026-11-21): "풍족도 시스템이 사라졌거든. 그래서 데일리를 돌리면서 통발 회수 하는게 정말
+  // 중요해졌어. 데일리 + 자동사냥때. 통발 회수하고 다시 던지는 과정을 넣어야해".
+  // 게임 번들 Fishing-BGHKzntZ.js(2026-11-21, 풍족도 문구 없음): 통발 자리 버튼은 "통발 설치하기" ↔
+  // "통발 수거하기"(설치 뒤 최소 10분이 지나야 켜짐). 설치 확인창 "통발 설치 확인"은 안내 문구뿐이고 재료·골드를
+  // 쓰지 않는다(POST /api/fishing/install-trap 빈 본문, 1분에 1마리, 최대 1시간·컴포트 팩 6시간 저장). 수거하면
+  // "통발 수거 결과" 창이 뜨고 "확인"으로 닫는다. 마을은 낚시 퀘스트와 같은 캐릭터별 낚시터만 쓴다(부길드는 자기
+  // 길드 땅 아스텔, 다른 마을 fallback 없음). 버튼 조합·확인창 문구를 확인하지 못하면 누르지 않고 끝낸다.
+  Modules.daily.TRAP_INSTALL_CONFIRM_LINES = ['통발을 설치하시겠습니까', '1분에 1마리씩'];
+  Modules.daily.TRAP_INSTALL_COST_WORDS = ['소모', '골드', '보석', '비용', '필요', '재료'];
+
+  Modules.daily.findFishingDialog = function (title) {
+    const dialogs = Core.gameElements('[role="dialog"]').filter((dialog) =>
+      Core.isElementVisible(dialog) && String(dialog.textContent || '').includes(title));
+    return dialogs.length === 1 ? dialogs[0] : null;
+  };
+
+  Modules.daily.fishingDialogButton = function (dialog, label) {
+    if (!dialog) return null;
+    const buttons = [...dialog.querySelectorAll('button')].filter((button) =>
+      button.textContent.trim() === label && !button.disabled && button.getAttribute('aria-disabled') !== 'true');
+    return buttons.length === 1 ? buttons[0] : null;
+  };
+
+  // 수거 결과 창을 읽어 로그에 남기고 닫는다. 창이 안 보이면 아무것도 누르지 않는다.
+  Modules.daily.closeTrapCollectResult = async function (moduleId, shouldCancel, waitMs = 6000) {
+    const dialog = await Core.waitFor(() => this.findFishingDialog('통발 수거 결과'), waitMs, 200, shouldCancel);
+    if (!dialog) return { found: false, closed: false, summary: null };
+    const summary = String(dialog.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+    Core.log(moduleId, `🎣 ${summary}`);
+    const clicked = await Core.safeClick(
+      () => (shouldCancel() ? null : this.fishingDialogButton(this.findFishingDialog('통발 수거 결과'), '확인')),
+      { beforeMin: 400, beforeMax: 800, afterMin: 300, afterMax: 600, shouldCancel }
+    );
+    if (!clicked) return { found: true, closed: false, summary };
+    const gone = await Core.waitFor(() => (this.findFishingDialog('통발 수거 결과') ? null : true), 5000, 200, shouldCancel);
+    return { found: true, closed: !!gone, summary };
+  };
+
+  Modules.daily.trapInstallButton = function () {
+    const state = this.readFishingGroundState();
+    if (state.state !== 'ABSENT' && state.state !== 'CAST_COOLDOWN') return null;
+    const buttons = Core.gameElements('button').filter((button) => Core.isElementVisible(button) &&
+      button.textContent.trim().replace(/\s+/g, ' ') === '통발 설치하기' &&
+      !button.disabled && button.getAttribute('aria-disabled') !== 'true');
+    return buttons.length === 1 ? buttons[0] : null;
+  };
+
+  // 통발이 수거 가능하면 수거하고, 비어 있으면(수거 뒤 포함) 다시 설치한다. 설치 직후라 아직 수거할 수 없으면
+  // 정상 보류(NOT_READY)로 그대로 둔다. 실패는 ok:false로 돌려줄 뿐 예외를 밖으로 던지지 않는다(runFishingTrapStep).
+  Modules.daily.runFishingTrapCycle = async function ({ moduleId = 'daily', shouldCancel = () => false } = {}) {
+    const stopped = (extra = {}) => ({ ok: true, stopped: true, outcome: 'STOPPED', code: 'STOPPED', ...extra });
+    if (shouldCancel()) return stopped();
+    const townName = this.fishingQuestTown();
+    if (!townName) return { ok: false, outcome: 'PRECONDITION_FAILED', code: 'FISHING_CHARACTER_MISSING' };
+    const ground = await this.goToFishingQuestGround(townName, shouldCancel);
+    if (ground.stopped || shouldCancel()) return stopped({ townName });
+    if (!ground.ok) return { ok: false, outcome: 'ACTION_FAILED', code: ground.code, message: ground.message, townName };
+    // 낚시 퀘스트가 앞에서 통발을 수거했다면 결과 창이 아직 떠 있을 수 있다.
+    if (this.findFishingDialog('통발 수거 결과')) await this.closeTrapCollectResult(moduleId, shouldCancel, 0);
+    if (shouldCancel()) return stopped({ townName });
+
+    let state = this.readFishingGroundState();
+    if (state.state === 'UNKNOWN') {
+      const rendered = await Core.waitFor(() => {
+        const current = this.readFishingGroundState();
+        return current.state === 'UNKNOWN' ? null : current;
+      }, 6000, 250, shouldCancel);
+      if (shouldCancel()) return stopped({ townName });
+      if (rendered) state = rendered;
+    }
+    const body = () => Core.bodyText().replace(/\s+/g, ' ');
+    if (state.state === 'INSTALLED_NOT_READY') {
+      const wait = body().match(/(\d+)초 뒤 통발 수거 가능/);
+      Core.log(moduleId, `🎣 통발: ${townName} 낚시터 — 아직 수거할 수 없어 그대로 둠${wait ? `(${wait[1]}초 뒤 수거 가능)` : ''}`);
+      return { ok: true, verified: true, outcome: 'NOT_READY', code: 'FISHING_TRAP_NOT_READY', townName,
+        collected: false, installed: false, waitSeconds: wait ? Number(wait[1]) : null };
+    }
+    if (state.state === 'UNKNOWN') {
+      const occupied = body().includes('점령하고 있어 낚시를 할 수 없습니다');
+      const code = occupied ? 'FISHING_TOWN_OCCUPIED' : 'FISHING_TRAP_STATE_UNKNOWN';
+      Core.log(moduleId, `⚠ 통발: ${townName} 낚시터 버튼 상태를 판정하지 못해 누르지 않음(${occupied ? '다른 길드 점령' : state.reason || '미확인'})`);
+      return { ok: false, outcome: 'VERIFY_FAILED', code, townName, state };
+    }
+
+    let collected = false;
+    let summary = null;
+    if (state.state === 'COLLECT_READY') {
+      const clicked = await Core.safeClick(() => {
+        if (shouldCancel()) return null;
+        const current = this.readFishingGroundState();
+        return current.state === 'COLLECT_READY' ? current.collect : null;
+      }, { beforeMin: 450, beforeMax: 850, afterMin: 700, afterMax: 1100, shouldCancel });
+      if (!clicked) {
+        return shouldCancel() ? stopped({ townName })
+          : { ok: false, outcome: 'ACTION_FAILED', code: 'FISHING_TRAP_COLLECT_CLICK_FAILED', townName };
+      }
+      collected = true;
+      summary = (await this.closeTrapCollectResult(moduleId, shouldCancel)).summary;
+      const settled = await Core.waitFor(() => {
+        const current = this.readFishingGroundState();
+        return current.state === 'ABSENT' || current.state === 'CAST_COOLDOWN' ? current : null;
+      }, 8000, 250, shouldCancel);
+      if (shouldCancel()) return stopped({ townName, collected, summary });
+      if (!settled) {
+        Core.log(moduleId, `⚠ 통발: ${townName} 낚시터 수거 뒤 빈 통발 상태를 확인하지 못해 설치하지 않음`);
+        return { ok: false, outcome: 'VERIFY_FAILED', code: 'FISHING_TRAP_COLLECT_UNVERIFIED', townName, collected, summary };
+      }
+      Core.log(moduleId, `🎣 통발 수거 완료: ${townName} 낚시터`);
+      state = settled;
+    }
+
+    if (!(await Core.safeClick(() => (shouldCancel() ? null : this.trapInstallButton()),
+      { beforeMin: 450, beforeMax: 850, afterMin: 350, afterMax: 650, shouldCancel }))) {
+      return shouldCancel() ? stopped({ townName, collected, summary })
+        : { ok: false, outcome: 'ACTION_FAILED', code: 'FISHING_TRAP_INSTALL_CLICK_FAILED', townName, collected, summary };
+    }
+    const confirmDialog = await Core.waitFor(() => this.findFishingDialog('통발 설치 확인'), 6000, 200, shouldCancel);
+    if (shouldCancel()) return stopped({ townName, collected, summary });
+    if (!confirmDialog) {
+      Core.log(moduleId, `⚠ 통발: ${townName} 낚시터 설치 확인창이 뜨지 않아 설치하지 않음`);
+      return { ok: false, outcome: 'VERIFY_FAILED', code: 'FISHING_TRAP_CONFIRM_MISSING', townName, collected, summary };
+    }
+    const confirmText = String(confirmDialog.textContent || '').replace(/\s+/g, ' ');
+    const missingLine = this.TRAP_INSTALL_CONFIRM_LINES.find((line) => !confirmText.includes(line));
+    const costWord = this.TRAP_INSTALL_COST_WORDS.find((word) => confirmText.includes(word));
+    if (missingLine || costWord) {
+      Core.log(moduleId, `⚠ 통발 설치 확인창 문구가 알던 것과 달라 취소함(${costWord ? `"${costWord}" 포함` : `"${missingLine}" 없음`}): ${confirmText.slice(0, 200)}`);
+      await Core.safeClick(() => this.fishingDialogButton(this.findFishingDialog('통발 설치 확인'), '취소'),
+        { beforeMin: 300, beforeMax: 600, shouldCancel: () => false });
+      return { ok: false, outcome: 'VERIFY_FAILED', code: 'FISHING_TRAP_CONFIRM_UNEXPECTED', townName, collected, summary,
+        confirmText: confirmText.slice(0, 300) };
+    }
+    if (!(await Core.safeClick(
+      () => (shouldCancel() ? null : this.fishingDialogButton(this.findFishingDialog('통발 설치 확인'), '확인')),
+      { beforeMin: 400, beforeMax: 750, afterMin: 700, afterMax: 1100, shouldCancel }
+    ))) {
+      return shouldCancel() ? stopped({ townName, collected, summary })
+        : { ok: false, outcome: 'ACTION_FAILED', code: 'FISHING_TRAP_CONFIRM_CLICK_FAILED', townName, collected, summary };
+    }
+    const installed = await Core.waitFor(() => (this.readFishingGroundState().state === 'INSTALLED_NOT_READY' ? true : null),
+      8000, 250, shouldCancel);
+    if (shouldCancel()) return stopped({ townName, collected, summary });
+    if (!installed) {
+      Core.log(moduleId, `⚠ 통발: ${townName} 낚시터 설치를 눌렀지만 설치된 상태를 확인하지 못함`);
+      return { ok: false, outcome: 'VERIFY_FAILED', code: 'FISHING_TRAP_INSTALL_UNVERIFIED', townName, collected, summary };
+    }
+    Core.log(moduleId, `🎣 통발 설치 완료: ${townName} 낚시터(10분 뒤부터 수거 가능)`);
+    return { ok: true, verified: true, outcome: 'SUCCESS', code: collected ? 'FISHING_TRAP_COLLECTED_REINSTALLED' : 'FISHING_TRAP_INSTALLED',
+      townName, collected, installed: true, summary };
+  };
+
+  // Daily(낚시 퀘스트 뒤)와 자동사냥(Daily 밖)에서 부르는 진입점. 통발은 덧붙이는 작업이라 실패해도 예외를 던지지
+  // 않고 로그만 남긴다(결과 관문이 단계 실패로 다른 캐릭터의 Daily를 멈추거나 퀘스트 단계를 빼지 않게).
+  Modules.daily.runFishingTrapStep = async function (moduleId, shouldCancel = () => false) {
+    try {
+      const result = await this.runFishingTrapCycle({ moduleId, shouldCancel });
+      if (result.ok === false) {
+        Core.log(moduleId, `⚠ 통발 회수·재설치 못 함(다음 작업은 계속): ${result.code}${result.message ? `: ${result.message}` : ''}`);
+      }
+      return result;
+    } catch (error) {
+      if (shouldCancel() || error?.code === 'STOPPED') return { ok: true, stopped: true, outcome: 'STOPPED', code: 'STOPPED' };
+      Core.log(moduleId, `⚠ 통발 회수·재설치 못 함(다음 작업은 계속): ${error?.message || error}`);
+      return { ok: false, outcome: 'ACTION_FAILED', code: 'FISHING_TRAP_EXCEPTION', message: String(error?.message || error) };
+    }
+  };
+
   // 같은 실행에서 다시 던지기 전 쿨다운 대기(주간·일간 공용). 진행하면 null, 아니면 돌려줄 결과.
   Modules.daily.waitForFishingRecast = async function (previous, shouldCancel, result) {
     const cooldown = previous?.cooldown;
@@ -11225,7 +12060,7 @@
     const statusEl = document.createElement('span');
     statusEl.textContent = '대기중';
     statusEl.style.cssText = 'margin-left:4px; font-size:11px;';
-    startBtn.addEventListener('click', () => Core.startModule('arena'));
+    startBtn.addEventListener('click', () => Core.startModule('arena', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('arena'));
     btnRow.append(startBtn, stopBtn);
     container.append(btnRow, statusEl);
@@ -12004,7 +12839,7 @@
       Core.hideBanner();
       Core.updateModuleButtons();
     });
-    startBtn.addEventListener('click', () => Core.startModule('rejob'));
+    startBtn.addEventListener('click', () => Core.startModule('rejob', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('rejob'));
     btnRow.appendChild(startBtn);
     btnRow.appendChild(stopBtn);
@@ -12671,8 +13506,8 @@
           return { ok: false, verified: false, code: 'QUEST_BATTLE_VITALITY_QUANTITY_UNVERIFIED', before };
         }
       }
-      const confirm = () => [...quantityDialog.querySelectorAll('button')]
-        .find((button) => button.textContent.trim() === '사용') || null;
+      // 2026-11-30 r38: 확정 버튼은 "사용" 또는 "1개 사용"(보유 2개 이상) — 넣은 수량 1과 맞는 버튼 하나만
+      const confirm = () => Core.findUseConfirmButton(quantityDialog, input ? 1 : null);
       if (!(await Core.safeClick(confirm, {
         beforeMin: 300, beforeMax: 600, afterMin: 450, afterMax: 800, shouldCancel,
       }))) {
@@ -13300,9 +14135,69 @@
     return items;
   };
 
+  // 2026-11-30(r41) 11/29 패치 뒤 '내 정보'는 장비 툴팁을 미리 그려 두지 않는다. 장비 이름 상자에 마우스가
+  // 올라갈 때만 role="tooltip"을 그리고, 그 id를 이름 상자의 aria-describedby에 단다(11/30 야근시러 실화면:
+  // "내구도" 다음 p = "8707/10000", 마우스를 떼면 닫힘). 마우스 올림·뗌 이벤트만 보내 읽는다 — 누르지 않는다.
+  const equipmentSlotLabels = () => Core.gameElements('p').filter((el) => el.children.length === 0 &&
+    EQUIPMENT_SLOTS.includes(el.textContent.trim()) && !el.closest('[role="presentation"]') && !el.closest('[role="tooltip"]'));
+  const legacyDurabilityPopovers = () => Core.gameElements('[role="presentation"]').filter((p) =>
+    [...p.querySelectorAll('p')].some((x) => x.textContent.trim() === '내구도'));
+
+  Modules.autohunt.readEquippedDurabilityByHover = async function (shouldCancel = () => false) {
+    const labels = equipmentSlotLabels();
+    if (labels.length !== EQUIPMENT_SLOTS.length || EQUIPMENT_SLOTS.some((s) => labels.filter((l) => l.textContent.trim() === s).length !== 1)) return null;
+    const tooltipOf = (box) => {
+      const id = box.getAttribute('aria-describedby');
+      const tip = id ? document.getElementById(id) : null;
+      return tip && tip.getAttribute('role') === 'tooltip' ? tip : null;
+    };
+    const fire = (box, type, relatedTarget) => {
+      const r = box.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
+      box.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, relatedTarget,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+    };
+    const items = [];
+    for (const label of labels) {
+      if (shouldCancel()) return null;
+      const slot = label.textContent.trim();
+      let card = label;
+      while (card.parentElement && labels.filter((other) => card.parentElement.contains(other)).length === 1) card = card.parentElement;
+      const name = card.textContent.trim().slice(slot.length).trim();
+      if (!name) continue;   // 빈 슬롯
+      const box = label.nextElementSibling;
+      if (!box || box.textContent.trim() !== name) return null;
+      const baseName = name.replace(/\s*\(\+\d+\)\s*$/, '').trim();
+      // relatedTarget 없이 보내야 React가 마우스 진입으로 본다(게임 안 요소에서 온 mouseover는 무시함, 11/30 실측)
+      fire(box, 'mouseover', null);
+      fire(box, 'mousemove', null);
+      const tip = await Core.waitFor(() => {
+        const t = tooltipOf(box);
+        return t && [...t.querySelectorAll('p')].some((x) => x.textContent.trim() === '내구도') ? t : null;
+      }, 4000, 150, shouldCancel);
+      let durability = null;
+      if (tip && tip.textContent.trim().startsWith(baseName)) {
+        const valueEl = [...tip.querySelectorAll('p')].find((x) => x.textContent.trim() === '내구도')?.nextElementSibling;
+        durability = parseDurability(valueEl?.textContent);
+      }
+      fire(box, 'mouseout', label);
+      if (!(await Core.waitFor(() => (tooltipOf(box) ? null : true), 3000, 150))) {
+        Core.log('autohunt', `${slot} 장비 툴팁이 닫히지 않았습니다(누르는 창이 아니라 사냥에는 영향 없음).`);
+      }
+      if (!durability) return null;
+      items.push({ slot, name, ...durability });
+    }
+    return items;
+  };
+
   Modules.autohunt.ensureEquipmentMaxDurability = async function (shouldCancel = () => false) {
     if (location.pathname.replace(/\/$/, '') !== '/status') await Core.goToCharacterPage('내 정보', '/status');
-    const items = await Core.waitFor(() => this.readEquippedDurability(), 8000, 250, shouldCancel);
+    // 예전 화면(숨은 툴팁)이면 그대로 읽고, 장비 라벨만 있고 숨은 툴팁이 하나도 없으면 마우스 올림으로 읽는다.
+    const found = await Core.waitFor(() => {
+      const legacy = this.readEquippedDurability();
+      if (legacy) return { items: legacy };
+      return equipmentSlotLabels().length === EQUIPMENT_SLOTS.length && !legacyDurabilityPopovers().length ? { hover: true } : null;
+    }, 8000, 250, shouldCancel);
+    const items = found?.hover ? await this.readEquippedDurabilityByHover(shouldCancel) : found?.items;
     if (!items) throw new Error('내 정보에서 장비 내구도를 읽지 못했습니다 — 사냥하지 않습니다.');
     Core.log('autohunt', `장비 내구도: ${items.map((i) => `${i.slot} ${i.name} ${i.current}/${i.max}`).join(', ') || '착용 장비 없음'}`);
     const targets = items.filter((i) => this.durabilityPlan(i.max).length);
@@ -13449,6 +14344,15 @@
         `시작 전 행동력이 이미 ${startEnergy}로 기준(${mod.config.minEnergy}) 이하라 사냥 없이 정지합니다.`
       );
       return;
+    }
+
+    // ⚠ 사용자 요청(2026-11-21): 자동사냥(행동력 접속·히드라 뒤 자동사냥 포함) 때도 통발을 수거하고 다시
+    // 설치한다. Daily 안의 사냥 단계에서는 하지 않는다(그 뒤 일간·주간 낚시 퀘스트가 설치된 통발 때문에 막히므로
+    // Daily는 낚시 퀘스트 뒤에 따로 한다). 낚시 마을로 옮겨도 아래 마을 위치 확인이 사냥 마을로 다시 맞춘다.
+    // 실패해도 사냥은 그대로 한다(로그만).
+    if (!Core.dailyActive && typeof Modules.daily?.runFishingTrapStep === 'function') {
+      await Modules.daily.runFishingTrapStep('autohunt', () => mod.stopRequested || !mod.running);
+      if (mod.stopRequested || !mod.running) return;
     }
 
     Core.log('autohunt', '시작 전 공용 프리셋 "사냥" 적용');
@@ -13822,7 +14726,7 @@
     startBtn.addEventListener('click', () => {
       const opt = mod.GROUND_OPTIONS.find((o) => o.suffix === groundSelect.value);
       if (opt?.hasFloor) mod.config.floor = Number(floorSelect.value);
-      Core.startModule('autohunt');
+      Core.startModule('autohunt', { manual: true });
     });
     stopBtn.addEventListener('click', () => Core.requestStopModule('autohunt'));
     btnRow.appendChild(startBtn);
@@ -14378,8 +15282,8 @@
           return false;
         }
       }
-      const confirm = () =>
-        [...quantityDialog.querySelectorAll('button')].find((button) => button.textContent.trim() === '사용') || null;
+      // 2026-11-30 r38: 확정 버튼은 "사용" 또는 "<넣은 수량>개 사용"(보유 2개 이상) — 그 수량과 맞는 버튼 하나만
+      const confirm = () => Core.findUseConfirmButton(quantityDialog, useQty);
       const usedQuantity = Core.dialogQuantity(quantityDialog);
       if (usedQuantity === null) {
         Core.notifyStopped('dungeon', '활력의 포션 수량 창의 수량을 읽지 못해 사용하지 않고 멈춥니다.');
@@ -15643,7 +16547,7 @@
     const statusEl = document.createElement('span');
     statusEl.textContent = '대기중';
     statusEl.style.cssText = 'margin-left:4px; font-size:11px;';
-    startBtn.addEventListener('click', () => Core.startModule('dungeon'));
+    startBtn.addEventListener('click', () => Core.startModule('dungeon', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('dungeon'));
     btnRow.appendChild(startBtn);
     btnRow.appendChild(stopBtn);
@@ -17980,7 +18884,7 @@
     const statusEl = document.createElement('span');
     statusEl.textContent = '대기중';
     statusEl.style.cssText = 'margin-left:4px; font-size:11px;';
-    startBtn.addEventListener('click', () => Core.startModule('deepdungeon'));
+    startBtn.addEventListener('click', () => Core.startModule('deepdungeon', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('deepdungeon'));
     btnRow.appendChild(startBtn);
     btnRow.appendChild(stopBtn);
@@ -18184,6 +19088,80 @@
     return true;
   };
 
+  // 2026-11-24 실화면(미니PC 룰루비데 9307, 메인4): 목록의 머리 카드는 MuiBox 테두리 2px이고, 선택된 카드만
+  // 테두리가 주황(rgb(245, 124, 0))이다. aria는 없고 클래스 이름은 빌드마다 바뀌는 해시라 계산된 테두리
+  // 색으로 본다. 주황 카드가 없으면(색이 바뀐 빌드) 다른 카드들과 색이 다른 카드 하나를 선택으로 본다.
+  Modules.guildboss.SELECTED_HEAD_BORDER = 'rgb(245, 124, 0)';
+  // r34 (메인4 19:56 수면양말 9303 실측, 어두운 테마): 선택 rgb(245, 184, 0) 노랑, 비선택 rgba(255, 255, 255, 0.3),
+  // 처치된 머리 rgba(255, 255, 255, 0.13). 밝은 테마는 선택 주황 rgb(245, 124, 0) / 비선택 rgba(0, 0, 0, 0.23).
+  // 두 선택 색을 모두 선택으로 보고, 처치된 카드(카드 글자 '처치됨')는 판독에서 뺀다.
+  Modules.guildboss.SELECTED_HEAD_BORDERS = ['rgb(245, 124, 0)', 'rgb(245, 184, 0)'];
+  Modules.guildboss.headCardOf = function (heading) {
+    let node = heading ? heading.parentElement : null;
+    for (let depth = 0; node && depth < 6; depth += 1) {
+      const style = window.getComputedStyle(node);
+      if (parseFloat(style.borderTopWidth) >= 2 && style.borderTopStyle !== 'none') return node;
+      node = node.parentElement;
+    }
+    return null;
+  };
+  Modules.guildboss.selectedHeadName = function (headNames) {
+    const cards = [];
+    // r31: 보이는 잎을 먼저 보고, 없으면 보이는지 판정이 안 된 잎도 본다(누르는 잎과 같은 기준)
+    const all = Core.gameElements('*').filter((el) => el.children.length === 0);
+    const shown = new Set(all.filter((el) => Core.isElementVisible(el)));
+    const leaves = [...shown].concat(all.filter((el) => !shown.has(el)));
+    for (const name of headNames || []) {
+      // 전투 기록 등 다른 곳에도 같은 이름이 나올 수 있다: 테두리 카드 안에 있는 이름만 본다
+      let card = null;
+      for (const el of leaves) {
+        if (el.textContent.trim() !== name) continue;
+        card = this.headCardOf(el);
+        if (card) break;
+      }
+      if (card && !String(card.textContent || '').includes('처치됨')) {
+        cards.push({ name, color: window.getComputedStyle(card).borderTopColor });
+      }
+    }
+    const orange = cards.filter((card) => this.SELECTED_HEAD_BORDERS.includes(card.color));
+    if (orange.length) return orange.length === 1 ? orange[0].name : null;
+    const counts = new Map();
+    for (const card of cards) counts.set(card.color, (counts.get(card.color) || 0) + 1);
+    const unique = cards.filter((card) => counts.get(card.color) === 1);
+    return cards.length >= 3 && unique.length === 1 ? unique[0].name : null;
+  };
+
+  // r31: 메인4가 19:15에 DevTools로 보내 선택을 옮긴 코드 그대로다(선택만 바꾸고 공격은 안 함).
+  //   leaf=[...document.querySelectorAll('*')].find(e=>e.children.length===0&&e.textContent.trim()===name)
+  //   o={bubbles,cancelable,view:window,clientX/Y=잎 가운데,button:0}; pointerdown→mousedown→pointerup→mouseup→click
+  // 매크로 패널(#lrm-*)만 뺀다. 패널은 게임 화면이 아니다.
+  Modules.guildboss.findHeadLeafExact = function (bossId, targetElement, headLabel) {
+    if (this.findHeadNameByElement(bossId, targetElement) !== headLabel) return null;   // 클릭 직전 fresh read
+    return Core.gameElements('*').find((el) => el.children.length === 0 && el.textContent.trim() === headLabel) || null;
+  };
+  Modules.guildboss.pressHeadLeaf = function (leaf) {
+    const r = leaf.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
+    leaf.dispatchEvent(new PointerEvent('pointerdown', o));
+    leaf.dispatchEvent(new MouseEvent('mousedown', o));
+    leaf.dispatchEvent(new PointerEvent('pointerup', o));
+    leaf.dispatchEvent(new MouseEvent('mouseup', o));
+    leaf.dispatchEvent(new MouseEvent('click', o));
+  };
+  // 실패하면 무엇을 눌렀는지 남긴다(다음 원인 찾기용, 읽기만).
+  Modules.guildboss.describeHeadLeaf = function (leaf, headLabel) {
+    try {
+      const r = leaf.getBoundingClientRect();
+      const same = Core.gameElements('*').filter((el) => el.children.length === 0 && el.textContent.trim() === headLabel);
+      const card = this.headCardOf(leaf);
+      return `<${leaf.tagName.toLowerCase()}> rect ${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}` +
+        ` 보임 ${Core.isElementVisible(leaf) ? 'Y' : 'N'} 같은 이름 잎 ${same.length}개 카드 ${card ? window.getComputedStyle(card).borderTopColor : '없음'}` +
+        ` 탭 ${document.visibilityState}`;
+    } catch (error) {
+      return `설명 실패(${error.message})`;
+    }
+  };
+
   // 목록에서 지정한 속성의 머리를 안정적으로 판독한 뒤 선택한다. 한 번의 transient
   // render miss는 기다리되, 동일 판독이 연속으로 확인되고 클릭 직전 fresh read도
   // 같을 때만 선택한다. 끝까지 불명확하면 잘못된 머리를 누르지 않고 중단한다.
@@ -18202,10 +19180,48 @@
         (el) => el.children.length === 0 && el.textContent.trim() === headLabel && Core.isElementVisible(el)
       );
     };
-    if (!(await Core.safeClick(findHeadHeading, { beforeMin: 650, beforeMax: 1000, afterMin: 700, afterMax: 1100 }))) {
+    // ⚠ 2026-11-24 미니PC 히드라(메인4 실화면 확인 19:15): 전투 뒤 목록으로 돌아오면 머리 카드가
+    // el.click()에 반응하지 않아 선택이 화염에 남았고, 화염이 선택된 채 공격하기로 들어가 결과를 확인하지
+    // 못했다(RESULT_UNKNOWN). pointerdown→mousedown→pointerup→mouseup→click 순서(dispatchRealClick)를
+    // 보내자 선택이 옮겨 갔다. 그래서 실제 클릭 순서로 누르고, 카드 테두리로 선택이 옮겨 간 것을 확인한
+    // 뒤에만 공격하기를 누른다. 옮겨 가지 않으면 공격하지 않고 멈춘다.
+    const headNames = (Modules.guildboss.BOSS_REGISTRY[bossId] || {}).headNames || [];
+    const selectedNow = () => (mod.selectedHeadName(headNames) === headLabel ? true : null);
+    // 이미 선택된 카드는 누르지 않는다(실제 클릭 순서가 선택을 풀지 모른다). 대상 재검증만 한다.
+    let selected = Boolean(selectedNow());
+    if (selected && !findHeadHeading()) {
       throw new Error(`"${headLabel}" 선택 직전 대상 재검증에 실패했습니다. 클릭하지 않고 중단합니다.`);
     }
+    // r31 (19:18 이라, r30 실기 실패): r30은 "보이는" 잎을 골라 Core.safeClick으로 눌렀고 선택이 안 옮겨 갔다.
+    // 메인4가 19:15에 손으로 성공한 코드를 그대로 쓴다: 문서 순서 첫 잎(보이는지 거르지 않음), button 0.
+    let lastLeaf = '';
+    for (let attempt = 1; attempt <= 2 && !selected; attempt += 1) {
+      await Core.humanDelay(attempt === 1 ? 1500 : 600, attempt === 1 ? 2200 : 900);
+      if (Core.defaultShouldCancel && Core.defaultShouldCancel()) throw new Error('사용자가 정지했습니다.');
+      const leaf = mod.findHeadLeafExact(bossId, targetElement, headLabel);
+      if (!leaf) {
+        throw new Error(`"${headLabel}" 선택 직전 대상 재검증에 실패했습니다. 클릭하지 않고 중단합니다.`);
+      }
+      lastLeaf = mod.describeHeadLeaf(leaf, headLabel);
+      mod.pressHeadLeaf(leaf);
+      selected = Boolean(await Core.waitFor(selectedNow, 3000, 200));
+      Core.log('guildboss', `머리 선택 클릭 ${attempt}/2: ${lastLeaf} → 선택된 머리: ${mod.selectedHeadName(headNames) || '알 수 없음'}`);
+    }
+    if (!selected) {
+      throw new Error(`HEAD_SELECTION_UNCHANGED: "${headLabel}" 선택이 화면에 반영되지 않았습니다(선택된 머리: ${mod.selectedHeadName(headNames) || '알 수 없음'}; 누른 잎 ${lastLeaf}). 공격하지 않고 중단합니다.`);
+    }
+    Core.log('guildboss', `"${headLabel}" 선택 확인(카드 테두리)`);
 
+    // r32 (19:25 이라, 메인4): 공격 직후 목록으로 돌아오면 직전 공격의 쿨타임(약 26~29초) 동안 버튼이
+    // "N초 뒤 공격 가능"이거나 비활성이라 찾기 4번이 모두 그 안에 끝났다. 누를 수 있는 공격하기를 45초까지 기다린다.
+    const attackReady = () => {
+      const button = Core.findButtonByText('공격하기');
+      return button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null;
+    };
+    if (!attackReady()) {
+      Core.log('guildboss', '"공격하기" 대기(직전 공격 쿨타임일 수 있음, 최대 45초)');
+      await Core.waitFor(attackReady, 45000, 500, Core.defaultShouldCancel);
+    }
     const attackListBtn = await Core.retryStep('"공격하기" 버튼 찾기', () => Core.findButtonByText('공격하기'));
     if (!attackListBtn) throw new Error('"공격하기" 버튼을 찾지 못했습니다.');
     if (!(await Core.safeClick(() => Core.findButtonByText('공격하기'), { beforeMin: 500, beforeMax: 900, afterMin: 800, afterMax: 1300 }))) {
@@ -18308,6 +19324,67 @@
     }, 8000, 250, () => !mod.running || mod.stopRequested);
   };
 
+  // r34: 화면 확인이 실패했을 때만 부른다. 내 공격 횟수(myParticipation.attackCount)가 늘었으면 공격이 들어간
+  // 것이다. 횟수를 공격 전·후 모두 못 읽을 때만 노린 머리 HP 감소·처치를 본다(횟수가 읽히는데 안 늘었으면 HP 감소는 다른
+  // 길드원의 공격일 수 있어 결과로 보지 않는다). 몇 번 다시 읽고, 끝내 못 보면 null(지금처럼 멈춤).
+  // r35 (메인4 20:1x): 마지막 읽기에서 내 공격 횟수가 공격 전·후 모두 읽히고 그대로면 '공격 안 나감'(notSubmitted)이다.
+  // 그때는 runAttackLoop가 같은 머리로 다시 들어가 재시도한다. 횟수를 못 읽으면 null(지금처럼 정지).
+  Modules.guildboss.gameDataAttackResult = async function (expectedHeadName, gameBefore, preAttackCount, reads = 3) {
+    const before = gameBefore.myAttacks;
+    const beforeHead = gameBefore.heads[expectedHeadName] || {};
+    let unchanged = false;
+    for (let read = 0; read < reads; read++) {
+      if (!this.running || this.stopRequested) return null;
+      const data = await this.readGameData();
+      const head = data && data.heads[expectedHeadName];
+      const mine = data && data.myAttacks;
+      unchanged = Boolean(before && mine && mine.used === before.used);
+      if (before && mine && mine.used > before.used) {
+        if (head && head.defeated) return { kind: 'selectedHeadDefeated', basis: '게임 데이터 처치' };
+        return { kind: 'gameDataConfirmed', basis: `내 공격 횟수 ${before.used} → ${mine.used}`,
+          countInfo: { current: mine.used, max: mine.max } };
+      }
+      // 리뷰(r34): 한쪽만 못 읽으면 비교할 횟수가 없다 — 그때 HP로 넘어가면 다른 길드원의 공격을 내 것으로 볼 수 있다
+      if (!before && data && !mine && head && Number.isFinite(head.hp) && Number.isFinite(beforeHead.hp)
+          && (head.defeated || head.hp < beforeHead.hp)) {
+        if (head.defeated) return { kind: 'selectedHeadDefeated', basis: '게임 데이터 처치' };
+        return { kind: 'gameDataConfirmed', basis: `HP ${beforeHead.hp} → ${head.hp}(횟수 못 읽음)`,
+          countInfo: { current: preAttackCount.current + 1, max: preAttackCount.max } };
+      }
+      if (read + 1 < reads) await Core.humanDelay(800, 1100);
+    }
+    return unchanged ? { kind: 'notSubmitted', basis: `내 공격 횟수 ${before.used} 그대로` } : null;
+  };
+
+  // r35: 공격이 안 나간 것이 확정되면(notSubmitted) 11/19 본 PC의 '머리 진입 실패' 재시도처럼 목록으로 돌아가 같은
+  // 머리로 다시 들어간다. 다시 들어간 뒤 게임 데이터로 그 공격이 늦게라도 들어갔는지 한 번 더 보고, 들어갔으면
+  // 다시 누르지 않고 그것을 결과로 쓴다(2중 공격 방지). 반환: 늦게 들어간 결과 또는 null(같은 공격을 다시).
+  Modules.guildboss.NOT_SUBMITTED_RETRIES = 3;
+  Modules.guildboss.reenterAfterNotSubmitted = async function (bossId, expectedHeadName, targetElement, gameBefore) {
+    await Core.humanDelay(2500, 4000);
+    if (!this.running || this.stopRequested) return { stopped: true };
+    await this.goToGuildBossScreen();
+    const head = await this.enterHeadBattle(bossId, targetElement);
+    if (head !== expectedHeadName) {
+      throw new Error(`공격 대상 검증 실패: 기대 "${expectedHeadName}" / 진입 "${head}". 공격하지 않습니다.`);
+    }
+    await Core.waitFor(() => (this.getBattleTargetHeadName(bossId) ? true : null), 8000, 250);
+    const late = await this.readGameDataRetrying();
+    const before = gameBefore.myAttacks;
+    const mine = late && late.myAttacks;
+    if (!before || !mine) {
+      // 리뷰(r35): 여기서 못 읽으면 늦게 들어갔는지 알 수 없다 — 다시 누르지 않고 멈춘다
+      throw new Error('GUILD_BOSS_ATTACK_RESULT_UNKNOWN: 다시 들어간 뒤 게임 데이터 내 공격 횟수를 읽지 못해 앞 공격이 늦게 들어갔는지 알 수 없습니다. 다시 누르지 않고 정지합니다.');
+    }
+    if (mine.used > before.used) {
+      const target = late.heads[expectedHeadName];
+      if (target && target.defeated) return { kind: 'selectedHeadDefeated', basis: '다시 들어간 뒤 게임 데이터 처치' };
+      return { kind: 'gameDataConfirmed', basis: `다시 들어간 뒤 내 공격 횟수 ${before.used} → ${mine.used}(늦게 반영)`,
+        countInfo: { current: mine.used, max: mine.max } };
+    }
+    return { retryBaseline: before.used };
+  };
+
   Modules.guildboss.runAttackLoop = async function (bossId, expectedHeadName, targetElement, attackLimit = null, options = {}) {
     const mod = this;
     // 2026-11-10: 히드라는 클릭마다 게임 데이터로 노린 머리를 확인한다 — 처치됐으면 누르지 않고, 못 읽으면
@@ -18315,6 +19392,8 @@
     const useGameData = options.gameData === true;
     let gameBefore = null;
     let unchangedInRow = 0;   // 한 번은 빗나감(회피)일 수 있다 — 연속 2번이면 멈춘다
+    let notSubmittedRetries = 0;   // r35: 공격 안 나감 확정 뒤 같은 머리 재진입 횟수
+    let retryBaseline = null;      // r35 리뷰: 재시도 클릭 직전 내 공격 횟수가 이 값이어야 누른다
     const maxAttacks = Number.isInteger(attackLimit) && attackLimit > 0
       ? attackLimit
       : mod.BOSS_REGISTRY[bossId].maxAttacks;
@@ -18359,6 +19438,10 @@
           Core.log('guildboss', `게임 데이터: "${expectedHeadName}" 이미 처치됨 · 공격하지 않음`);
           return { stopped: true, headDefeated: true, defeatedBeforeSubmission: true };
         }
+        if (retryBaseline !== null && (!gameBefore.myAttacks || gameBefore.myAttacks.used !== retryBaseline)) {
+          // 리뷰(r35): 다시 들어간 뒤 확인과 이 클릭 사이에 앞 공격이 늦게 들어갔을 수 있다 — 누르지 않고 멈춘다
+          throw new Error(`GUILD_BOSS_ATTACK_RESULT_UNKNOWN: 다시 누르기 직전 내 공격 횟수가 ${retryBaseline}에서 바뀌었거나 읽히지 않습니다(앞 공격이 늦게 들어갔을 수 있음). 다시 누르지 않고 정지합니다.`);
+        }
         if (!mod.running || mod.stopRequested) return { stopped: true };
       }
 
@@ -18395,7 +19478,28 @@
         throw new Error('공격 버튼 클릭에 실패했습니다.');
       }
 
-      const result = await mod.waitForAttackResult(bossId, expectedHeadName, preAttackCount);
+      let result = await mod.waitForAttackResult(bossId, expectedHeadName, preAttackCount);
+      // r34 (메인4 19:4x): 공격은 들어갔는데(게임 데이터 횟수·HP 감소) 화면 확인이 8초 안에 안 돼 매 차례 1타 뒤
+      // RESULT_UNKNOWN으로 멈췄다. 히드라는 게임 데이터가 정본(11/10)이므로 그 횟수 증가도 결과로 본다.
+      if (!result && useGameData && gameBefore && mod.running && !mod.stopRequested) {
+        result = await mod.gameDataAttackResult(expectedHeadName, gameBefore, preAttackCount);
+      }
+      if (result && result.kind === 'notSubmitted') {
+        notSubmittedRetries += 1;
+        if (notSubmittedRetries > mod.NOT_SUBMITTED_RETRIES) {
+          // 리뷰(r35): 마지막 클릭이 늦게 들어갔을 수 있으므로 재시도 사유(TARGET_LOST)가 아닌 RESULT_UNKNOWN으로 멈춘다
+          throw new Error(`GUILD_BOSS_ATTACK_RESULT_UNKNOWN: 공격이 ${mod.NOT_SUBMITTED_RETRIES}번 다시 들어가도 나가지 않았습니다(${result.basis}, NOT_SUBMITTED). 추가 공격 없이 정지합니다.`);
+        }
+        Core.log('guildboss', `⚠ 공격이 나가지 않음(${result.basis}) · 머리 진입 실패로 보고 "${expectedHeadName}" 다시 들어감 ${notSubmittedRetries}/${mod.NOT_SUBMITTED_RETRIES}`);
+        result = await mod.reenterAfterNotSubmitted(bossId, expectedHeadName, targetElement, gameBefore);
+        if (result && result.stopped) return { stopped: true };
+        if (result && Number.isInteger(result.retryBaseline)) {
+          retryBaseline = result.retryBaseline;
+          i -= 1;   // 같은 공격을 다시: 다음 반복이 대상·쿨타임·횟수를 다시 확인한 뒤 정확히 한 번 누른다
+          continue;
+        }
+      }
+      retryBaseline = null;
       if (!result) {
         if (!mod.running || mod.stopRequested) return { stopped: true };
         throw new Error('GUILD_BOSS_ATTACK_RESULT_UNKNOWN: 한 번의 공격 클릭 뒤 8초 안에 공격 횟수 증가 또는 선택 머리 처치 상태를 확인하지 못했습니다. 재시도하지 않고 정지합니다.');
@@ -18418,6 +19522,9 @@
       if (result.kind === 'selectedHeadDefeated') {
         Core.log('guildboss', `선택 머리 처치 상태 확인: "${expectedHeadName}". 추가 공격 없이 개인 공격 세션을 종료합니다.`);
         return { stopped: true, headDefeated: true, headDefeatedAfterSubmission: true };
+      }
+      if (result.kind === 'gameDataConfirmed') {
+        Core.log('guildboss', `공격 결과를 게임 데이터로 확인(${result.basis}) · 화면 숫자는 8초 안에 안 바뀜`);
       }
 
       const countInfo = result.countInfo;
@@ -18824,7 +19931,9 @@
       return head;
     });
     const before = mod.countDefeats();
-    const result = await mod.runAttackLoop(bossId, headLabel, element, 1);
+    // r35: 봉인 공격도 게임 데이터로 결과를 본다(봉인 루틴은 이미 게임 데이터 횟수로 진행한다). 11/19·11/24의
+    // '공격 안 나감'이 봉인 차례였다 — 이것이 없으면 같은 머리 재진입(r35)·게임 데이터 결과(r34)가 봉인에 닿지 않는다.
+    const result = await mod.runAttackLoop(bossId, headLabel, element, 1, { gameData: bossId === 'hydra' });
     await Core.humanDelay(1500, 2200);
     return { headLabel, lost: mod.countDefeats() > before, result, count: mod.getAttackCount() };
   };
@@ -19322,7 +20431,7 @@
     statusEl.style.cssText = 'margin-left:4px; font-size:11px;';
     startBtn.addEventListener('click', () => {
       Modules.guildboss.activeBossId = bossId;
-      Core.startModule('guildboss');
+      Core.startModule('guildboss', { manual: true });
     });
     stopBtn.addEventListener('click', () => Core.requestStopModule('guildboss'));
     btnRow.appendChild(startBtn);
@@ -20235,7 +21344,7 @@
     const statusEl = document.createElement('div');
     statusEl.textContent = '대기중';
     statusEl.style.cssText = 'font-size:11px; color:#ccc; margin-top:6px;';
-    startBtn.addEventListener('click', () => Core.startModule('relic'));
+    startBtn.addEventListener('click', () => Core.startModule('relic', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('relic'));
     btnRow.append(startBtn, stopBtn);
     container.append(btnRow, statusEl);
@@ -20630,6 +21739,7 @@
   Modules.trainingdecisions.openInventoryTab = async function (tabText, runId) {
     this.assertActive(runId);
     if (location.pathname.replace(/\/$/, '') !== '/inventory') await Core.goToCharacterPage('인벤토리', '/inventory');
+    await Core.assertTableInventoryLayout(`수행·결정 ${tabText}`, () => this.shouldCancel(runId));
     const tab = await Core.waitFor(
       () => this.visibleExact(document, '[role="tab"],button', tabText)[0] || null,
       8000, 200, () => this.shouldCancel(runId)
@@ -21043,7 +22153,7 @@
     const statusEl = document.createElement('div');
     statusEl.textContent = '대기중';
     statusEl.style.cssText = 'font-size:11px; color:#ccc; margin-top:6px;';
-    startBtn.addEventListener('click', () => Core.startModule('trainingdecisions'));
+    startBtn.addEventListener('click', () => Core.startModule('trainingdecisions', { manual: true }));
     stopBtn.addEventListener('click', () => Core.requestStopModule('trainingdecisions'));
     btnRow.append(startBtn, stopBtn);
     container.append(description, safety, btnRow, statusEl);
@@ -21094,9 +22204,12 @@
     const cells = row && row.querySelectorAll ? [...row.querySelectorAll('td')] : [];
     const text = this.normalize(cells[1] ? cells[1].textContent : '');
     // 개수 칸 "76"을 기본으로 "x76"·"76개"도 받고, 못 읽으면 이름 칸 꼬리 "x76"을 쓴다.
-    const match = text.match(/^x?\s*([\d,]+)\s*개?$/) ||
-      this.normalize(cells[0] ? cells[0].textContent : '').match(/x([\d,]+)$/);
-    return match ? Number(match[1].replace(/,/g, '')) : null;
+    // 2026-11-21: 둘 다 있는데 다르면 모르는 것이라 null(Core.inventoryRowCount와 같은 규칙).
+    const toCount = (match) => (match ? Number(match[1].replace(/,/g, '')) : null);
+    const cell = toCount(text.match(/^x?\s*([\d,]+)\s*개?$/));
+    const tail = toCount(this.normalize(cells[0] ? cells[0].textContent : '').match(/x([\d,]+)$/));
+    if (cell !== null && tail !== null && cell !== tail) return null;
+    return cell !== null ? cell : tail;
   };
 
   Modules.inventorycleanup.rowUseButton = function (row) {
@@ -21168,6 +22281,7 @@
       const arrived = await Core.waitFor(() => (location.pathname.replace(/\/$/, '') === '/inventory' ? true : null), 10000, 250, shouldCancel);
       if (!arrived) throw new Error('인벤토리 이동을 확인하지 못했습니다.');
     }
+    await Core.assertTableInventoryLayout(`인벤토리 정리 ${category}`, shouldCancel);
     const findTab = () => Core.gameElements('[role="tab"], button').find((el) => this.normalize(el.textContent) === '소모품' && Core.isElementVisible(el)) || null;
     const tab = await Core.waitFor(findTab, 8000, 200, shouldCancel);
     if (!tab) throw new Error('인벤토리 소모품 탭을 찾지 못했습니다.');
@@ -21176,9 +22290,66 @@
         throw new Error('인벤토리 소모품 탭을 열지 못했습니다.');
       }
     }
+    // 2026-11-21(연이 18:28·앙마 19:08 "필터 "책" 버튼이 화면에 없습니다"): 11/17 게임 업데이트로 "책" 토글이 없어지고
+    // 교본은 2단 필터의 성장 > 책에 든다. 새 필터가 보이면 그 경로로 고르고, 예전 토글 화면은 예전 방식 그대로다.
+    if (category === '책' && (await this.twoLevelFilterShown(shouldCancel))) {
+      await this.selectTwoLevelCategory('성장', '책', shouldCancel);
+      return;
+    }
     await Core.selectOnlyInventoryCategory(category, INVENTORY_CLEANUP_MODULE);
     const chip = Core.findButtonByText(category);
     if (!chip || chip.getAttribute('aria-pressed') !== 'true') throw new Error(`소모품 "${category}" 칩을 켜지 못했습니다.`);
+  };
+
+  // 새 2단 필터(번들 TwoLevelFilterBar-*.js·useItemFilters-*.js, 11/16 배포): 대분류 묶음 [aria-label="소모품 분류"]
+  // (전체·상자·연금·지도·장비·성장·기타)와, 하위가 있는 대분류를 고르면 나오는 [aria-label="소모품 하위 분류"].
+  // 성장의 하위는 책·돌·물약이다(itemClassify: 이름이 "…교본"·"…의 책"·"…비급"이면 growth/book).
+  // 11/18 실화면: 상자를 고르면 하위 묶음(보스·던전·장비·유물·기타)이 나왔다. 성장 하위 묶음은 번들 기준이다(실화면 미확인).
+  Modules.inventorycleanup.consumableGroup = function (kind) {
+    return Core.gameElements(`[aria-label="소모품 ${kind}"]`).find((el) => Core.isElementVisible(el)) || null;
+  };
+  // 소모품 탭을 막 연 직후 묶음이 늦게 그려질 수 있어 잠깐(최대 3초) 기다린다. 없으면 예전 토글 화면으로 본다.
+  Modules.inventorycleanup.twoLevelFilterShown = async function (shouldCancel) {
+    return !!(this.consumableGroup('분류') || (await Core.waitFor(() => this.consumableGroup('분류'), 3000, 150, shouldCancel)));
+  };
+  Modules.inventorycleanup.groupButtons = function (group, label) {
+    return group ? [...group.querySelectorAll('button')].filter((b) => this.normalize(b.textContent) === label && Core.isElementVisible(b)) : [];
+  };
+  Modules.inventorycleanup.pressedLabels = function (group) {
+    return group ? [...group.querySelectorAll('button')].filter((b) => b.getAttribute('aria-pressed') === 'true')
+      .map((b) => this.normalize(b.textContent)) : [];
+  };
+
+  // 대분류 top → 하위 sub를 고른다. 이미 눌린 버튼은 다시 누르지 않는다(한 번 더 누르면 선택이 풀린다).
+  // 묶음 안에서 그 이름 버튼이 정확히 1개일 때만 누르고, 끝에 두 묶음 모두 눌린 것이 정확히 그 하나인지 확인한다.
+  // 확인하지 못하면 아무 아이템도 누르지 않고 멈춘다.
+  Modules.inventorycleanup.selectTwoLevelCategory = async function (top, sub, shouldCancel) {
+    const press = async (kind, label) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const buttons = this.groupButtons(this.consumableGroup(kind), label);
+        if (buttons.length !== 1) {
+          throw new Error(`인벤토리 필터 "${label}" 버튼을 "소모품 ${kind}"에서 하나로 찾지 못했습니다 - 진행하지 않고 멈춥니다.`);
+        }
+        if (buttons[0].getAttribute('aria-pressed') === 'true') return;
+        await Core.humanDelay(300, 600);
+        if (shouldCancel && shouldCancel()) throw new Error('사용자가 인벤토리 정리를 정지했습니다.');
+        Core.dispatchRealClick(buttons[0]);
+        const pressed = await Core.waitFor(() => (this.groupButtons(this.consumableGroup(kind), label)[0]
+          ?.getAttribute('aria-pressed') === 'true' ? true : null), 2500, 150, shouldCancel);
+        if (pressed) return;
+      }
+      throw new Error(`인벤토리 필터 "${label}"가 켜진 것을 확인하지 못했습니다(3회 시도) - 진행하지 않고 멈춥니다.`);
+    };
+    await press('분류', top);
+    const subGroup = await Core.waitFor(() => this.consumableGroup('하위 분류'), 3000, 150, shouldCancel);
+    if (!subGroup) throw new Error(`"${top}" 하위 분류가 보이지 않습니다 - 진행하지 않고 멈춥니다.`);
+    await press('하위 분류', sub);
+    const tops = this.pressedLabels(this.consumableGroup('분류'));
+    const subs = this.pressedLabels(this.consumableGroup('하위 분류'));
+    if (tops.length !== 1 || tops[0] !== top || subs.length !== 1 || subs[0] !== sub) {
+      throw new Error(`인벤토리 필터가 "${top} > ${sub}"만 켜진 것을 확인하지 못했습니다(분류 ${tops.join(',') || '없음'} / 하위 ${subs.join(',') || '없음'}) - 진행하지 않고 멈춥니다.`);
+    }
+    Core.log(INVENTORY_CLEANUP_MODULE, `인벤토리 필터를 "${top} > ${sub}"만 켜진 상태로 정렬 완료`);
   };
 
   // 인벤토리는 마지막으로 보던 페이지를 유지한다. 현재 페이지 표시가 "page 1"이 아니면 "Go to page 1"로
@@ -21509,6 +22680,8 @@
     if (chip.getAttribute('aria-pressed') !== 'true') {
       Core.dispatchRealClick(chip);
       await Core.humanDelay(400, 700);
+      // 2026-11-30 r38(미니세션 대조): 눌린 것을 다시 확인한다. 못 하면 다른 연금 목록에서 고를 수 있어 멈춘다.
+      if (Core.findButtonByText('교환')?.getAttribute('aria-pressed') !== 'true') throw new Error('연금 "교환" 칩이 켜진 것을 확인하지 못했습니다.');
     }
     const ready = await Core.waitFor(() => (this.alchemyRow('금화 주머니', false) ? true : null), 6000, 200, shouldCancel);
     if (!ready) throw new Error('연금 교환 목록(금화 주머니 줄)을 확인하지 못했습니다.');
@@ -21620,12 +22793,16 @@
 
   // 4) 금화 주머니·대형 금화 주머니만 전부 쓴다(골드는 은행으로 바로 들어간다).
   Modules.inventorycleanup.usePouches = async function (shouldCancel) {
-    await this.goInventoryCategory('기타', shouldCancel);
+    // 2026-11-21 r17: 새 2단 필터에서 금화 주머니는 "상자"에 든다(번들 itemClassify: "…금화 주머니" → box). "기타"를 켜면
+    // 주머니가 안 보여 아무것도 쓰지 않고 "주머니 없음"으로 끝났다. 새 화면에서는 "상자"를 켜고, 이름이 정확히
+    // 금화 주머니·대형 금화 주머니인 줄만 쓴다(상자 열기 단계는 이름에 "상자"가 든 줄만 쓰므로 겹치지 않음).
+    const category = (await this.twoLevelFilterShown(shouldCancel)) ? '상자' : '기타';
+    await this.goInventoryCategory(category, shouldCancel);
     const used = {};
     for (let i = 0; i < 400; i++) {
       if (shouldCancel()) return { used, done: false };
-      const chip = Core.findButtonByText('기타');
-      if (!chip || chip.getAttribute('aria-pressed') !== 'true') await Core.selectOnlyInventoryCategory('기타', INVENTORY_CLEANUP_MODULE);
+      const chip = Core.findButtonByText(category);
+      if (!chip || chip.getAttribute('aria-pressed') !== 'true') await Core.selectOnlyInventoryCategory(category, INVENTORY_CLEANUP_MODULE);
       const row = await this.findUsableRow((name) => INVENTORY_CLEANUP_POUCHES.includes(name), shouldCancel);
       if (!row) return { used, done: true };
       const name = this.rowItemName(row);
@@ -21634,6 +22811,23 @@
       used[name] = (used[name] || 0) + n;
     }
     return { used, done: false };
+  };
+
+  // 2026-11-30 r38(미니세션): 인벤토리가 예전 표 화면인지 먼저 본다. 카드형(11/29 패치)이거나 확인하지 못하면 증표 교환
+  // (대장간)까지 포함해 아무 단계도 시작하지 않는다 — 주머니를 못 쓰는데 증표만 바꾸는 것은 의미가 없고 대장간도 바뀌었을 수 있다.
+  // 멈춘 이유(문구)를 돌려준다. 표 화면이면 null.
+  Modules.inventorycleanup.inventoryLayoutStop = async function (shouldCancel) {
+    try {
+      if (location.pathname.replace(/\/$/, '') !== '/inventory') {
+        await Core.clickNavMenuExact('캐릭', '인벤토리', shouldCancel);
+        const arrived = await Core.waitFor(() => (location.pathname.replace(/\/$/, '') === '/inventory' ? true : null), 10000, 250, shouldCancel);
+        if (!arrived) throw new Error('인벤토리 이동을 확인하지 못했습니다.');
+      }
+      await Core.assertTableInventoryLayout('인벤토리 정리', shouldCancel);
+      return null;
+    } catch (error) {
+      return error.message;
+    }
   };
 
   Modules.inventorycleanup.runWeekly = async function (shouldCancel) {
@@ -21651,6 +22845,14 @@
     };
     const start = await stage('시작 은행 확인', () => this.readStatus(shouldCancel));
     if (shouldCancel()) return stopped;
+    const layoutStop = await this.inventoryLayoutStop(shouldCancel);
+    if (shouldCancel()) return stopped;
+    if (layoutStop) {
+      report.warnings.push(layoutStop);
+      const message = `⚠ ${layoutStop} - 상자·교본·증표 교환·주머니 모두 하지 않음`;
+      Core.log(INVENTORY_CLEANUP_MODULE, `🧹 주간 인벤토리 정리: ${message}`);
+      return { ok: true, verified: false, outcome: 'INCOMPLETE', code: 'INVENTORY_LAYOUT_CHANGED', message, report };
+    }
     report.boxes = await stage('상자', () => this.openBoxes(shouldCancel));
     if (report.boxes?.skipped.length) report.warnings.push(`모르는 확인창으로 건너뛴 상자: ${report.boxes.skipped.join(', ')}`);
     if (shouldCancel()) return stopped;
@@ -21679,6 +22881,55 @@
     return complete
       ? { ok: true, verified: true, outcome: 'SUCCESS', code: 'WEEKLY_INVENTORY_CLEANED', message, report }
       : { ok: true, verified: false, outcome: 'INCOMPLETE', code: 'WEEKLY_INVENTORY_PARTIAL', message, report };
+  };
+
+  // 2026-11-28 r36 (사용자 11/27 "팩 필요한애들은 바로 하는거지", 11/28 새 명령 "넣어"): 거래소 팩을 사야 하는데
+  // 은행 골드가 모자라면(GOLD_SHORT) Operator가 그 캐릭터에서 주간 정리의 3)·4)단계만 돌린다 — 증표 교환·
+  // 금화 주머니 제작(balanceTokens)과 주머니 사용(usePouches). 상자·교본은 하지 않고, 주간 완료 기록도 쓰지
+  // 않는다(토·일 Daily의 주간 정리는 그대로). 시작·끝 은행은 내 정보에서 읽어 Operator가 구매를 다시 판단한다.
+  Modules.inventorycleanup.runPouches = async function (shouldCancel) {
+    const report = { tokens: null, pouches: null, bank: null, warnings: [] };
+    const stopped = { ok: true, verified: false, outcome: 'DEFERRED', code: 'STOPPED', message: '정지됨', report };
+    const stage = async (label, fn) => {
+      try { return await fn(); } catch (error) {
+        report.warnings.push(`${label} 실패: ${error.message}`);
+        Core.log(INVENTORY_CLEANUP_MODULE, `⚠ 금화 주머니 정리 ${label} 실패(다음 단계는 계속): ${error.message}`);
+        return null;
+      }
+    };
+    const start = await stage('시작 은행 확인', () => this.readStatus(shouldCancel));
+    if (shouldCancel()) return stopped;
+    const layoutStop = await this.inventoryLayoutStop(shouldCancel);
+    if (shouldCancel()) return stopped;
+    if (layoutStop) {
+      report.warnings.push(layoutStop);
+      report.bank = start?.gold ? { before: start.gold.bank, after: start.gold.bank, gain: 0 } : null;
+      const message = `⚠ ${layoutStop} - 증표 교환·주머니 모두 하지 않음`;
+      Core.log(INVENTORY_CLEANUP_MODULE, `🪙 금화 주머니 정리: ${message}`);
+      return { ok: true, verified: false, outcome: 'INCOMPLETE', code: 'INVENTORY_LAYOUT_CHANGED', message, report };
+    }
+    report.tokens = await stage('증표 교환', () => this.balanceTokens(shouldCancel));
+    if (shouldCancel()) return stopped;
+    report.pouches = await stage('주머니', () => this.usePouches(shouldCancel));
+    if (shouldCancel()) return stopped;
+    const end = await stage('끝 은행 확인', () => this.readStatus(shouldCancel));
+    const bankOf = (read) => (Number.isSafeInteger(read?.gold?.bank) ? read.gold.bank : null);
+    const before = bankOf(start);
+    const after = bankOf(end);
+    report.bank = { before, after, gain: before !== null && after !== null ? after - before : null };
+    const fmt = (n) => Number(n).toLocaleString('en-US');
+    const pouches = Object.entries(report.pouches?.used || {}).map(([name, n]) => `${name} ${n}`).join(', ') || (report.pouches ? '없음' : '실패');
+    const tokens = report.tokens
+      ? `증표 교환 각성+${report.tokens.plan.toAwaken}·징표+${report.tokens.plan.toBoss} → 금화 주머니 ${report.tokens.plan.pouches}개`
+      : '증표 교환 실패';
+    const message = `${tokens} / 주머니 ${pouches} / 은행 ` +
+      (report.bank.gain !== null ? `+${fmt(report.bank.gain)} G (${fmt(before)} → ${fmt(after)})` : '확인 못 함') +
+      (report.warnings.length ? ` / ⚠ ${report.warnings.join(' / ')}` : '');
+    Core.log(INVENTORY_CLEANUP_MODULE, `🪙 금화 주머니 정리: ${message}`);
+    const complete = !!(report.tokens && report.pouches?.done && report.bank.gain !== null) && !report.warnings.length;
+    return complete
+      ? { ok: true, verified: true, outcome: 'SUCCESS', code: 'POUCHES_USED', message, report }
+      : { ok: true, verified: false, outcome: 'INCOMPLETE', code: 'POUCHES_PARTIAL', message, report };
   };
 
   // 현재 열린 재부여 창만 사용한다. 장비 목록에서 이름으로 대상을 찾지 않는다.
@@ -21734,13 +22985,58 @@
         const grade = row.firstElementChild?.textContent?.trim().replace(/\s*등급$/, '');
         const raw = row.querySelector('p')?.textContent?.trim();
         const option = raw?.replace(/\s+[+-]\d+(?:\.\d+)?%?$/, '');
-        const locked = [...row.querySelectorAll('p')].some(el => el.textContent?.trim() === '고정');
+        const locked = [...row.querySelectorAll('p'), ...row.querySelectorAll('span')].some(el => el.textContent?.trim() === '고정');
         return { grade, option, locked };
       }).filter(row => LIBERATION_REROLL_GRADES.includes(row.grade) && row.option);
+    },
+    // 2026-12-01 r50: the game's reroll window was redesigned (bundle Refinery-DIXo-Xf_, 12/01): title always
+    // "효과 재부여", owned tickets "보유 해방 효과 유지권 N개", item header "<name> … N차 해방"(span), a
+    // "해방 효과 유지" checkbox (FormControlLabel) + cost radios [role=radiogroup][aria-label="해방 효과 유지 비용"]
+    // ("유지권 1개 (보유 N개)") + button "재부여 (유지권 1개)"; after a roll [role=radiogroup][aria-label="적용할 효과"]
+    // with the "기존 효과"/"새 효과" cards and "다시 재부여 (유지권 1개)". Buttons are ChargingButtons (aria-disabled
+    // and data-charging for 200 ms after each result). Exact texts only; anything else stops without pressing.
+    readSnapshotNewUi(dialog) {
+      const exact = (el) => String(el?.textContent || '').replace(/\s+/g, ' ').trim();
+      const ticketMatch = dialog.textContent.match(/보유 해방 효과 유지권\s*([\d,]+)개/);
+      if (!ticketMatch) return null;
+      const tickets = Number(ticketMatch[1].replace(/,/g, ''));
+      const liberated = [...dialog.querySelectorAll('span')].filter(el => /^\d+차 해방$/.test(exact(el)));
+      if (liberated.length !== 1 || !liberated[0].parentElement) return null;
+      const header = liberated[0].parentElement;
+      const detail = exact(liberated[0]);
+      const name = exact(header).slice(0, -detail.length).trim();
+      if (!name) return null;
+      const categoryTabs = [...document.querySelectorAll('[role="tablist"]')].find(list =>
+        ['무기', '방어구', '장신구'].every(label => [...list.querySelectorAll('[role="tab"]')].some(tab => tab.textContent.trim() === label)));
+      const selectedCategory = categoryTabs?.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim();
+      const type = Object.keys(LIBERATION_REROLL_TYPES).find(key => LIBERATION_REROLL_TYPES[key] === selectedCategory);
+      const choice = dialog.querySelector('[role="radiogroup"][aria-label="적용할 효과"]');
+      const mode = choice ? 'result' : 'initial';
+      const after = choice ? [...choice.querySelectorAll('[role="radio"]')].filter(card => exact(card.firstElementChild) === '새 효과') : [];
+      const candidate = mode === 'result' && after.length === 1 ? this.readRows(after[0]) : [];
+      const buttonText = mode === 'result' ? '다시 재부여 (유지권 1개)' : '재부여 (유지권 1개)';
+      const buttons = [...dialog.querySelectorAll('button')].filter(el => exact(el) === buttonText);
+      const rerollButton = buttons.length === 1 ? buttons[0] : null;
+      let keepToggle = null;
+      let costRadio = null;
+      if (mode === 'initial') {
+        const toggles = [...dialog.querySelectorAll('label')].filter(el => exact(el) === '해방 효과 유지' && el.querySelector('input[type="checkbox"]'));
+        keepToggle = toggles.length === 1 ? toggles[0] : null;
+        const costs = dialog.querySelector('[role="radiogroup"][aria-label="해방 효과 유지 비용"]');
+        const radios = costs ? [...costs.querySelectorAll('[role="radio"]')].filter(el => /^유지권 1개 \(보유 [\d,]+개\)$/.test(el.getAttribute('aria-label') || '')) : [];
+        costRadio = radios.length === 1 ? radios[0] : null;
+      }
+      return { identity: { name, detail, type }, dialog, mode, candidate, tickets, rerollButton, ticketLabel: null,
+        newUi: true, keepToggle, costRadio };
+    },
+    buttonReady(button) {
+      return !!button && !button.disabled && button.getAttribute?.('aria-disabled') !== 'true' && !button.hasAttribute?.('data-charging');
     },
     readSnapshot() {
       const route = new URLSearchParams(window.location.search).get('tab');
       if (window.location.pathname !== '/refinery' || route !== 'reroll') return null;
+      const titled = [...document.querySelectorAll('[role="dialog"]')].filter(d => d.querySelector('h2')?.textContent?.trim() === '효과 재부여');
+      if (titled.length === 1 && /보유 해방 효과 유지권/.test(titled[0].textContent)) return this.readSnapshotNewUi(titled[0]);
       const dialog = document.querySelector('[role="dialog"]');
       const heading = dialog?.querySelector('h2')?.textContent?.trim();
       if (!dialog || !heading?.startsWith('효과 재부여')) return null;
@@ -21852,7 +23148,39 @@
           Core.notifyStopped(this.id, '해방 효과 유지권 보유량을 확인할 수 없거나 부족합니다.');
           return;
         }
-        if (snapshot.mode === 'initial' && !snapshot.rerollButton) {
+        if (snapshot.newUi && snapshot.mode === 'initial' && !snapshot.rerollButton) {
+          // r50: 해방 효과 유지 on, then the "유지권 1개" cost; only then the button reads "재부여 (유지권 1개)".
+          const sameWindow = (next) => next && next.dialog === dialog && next.identity.name === identity.name &&
+            next.identity.detail === identity.detail && next.identity.type === identity.type && next.mode === 'initial';
+          const checkbox = snapshot.keepToggle?.querySelector('input[type="checkbox"]');
+          if (!snapshot.keepToggle || !checkbox || checkbox.disabled) {
+            Core.notifyStopped(this.id, '"해방 효과 유지" 선택 항목을 찾지 못했습니다.');
+            return;
+          }
+          if (!checkbox.checked) {
+            checkbox.click();
+            await Core.sleep(400);
+            snapshot = this.readSnapshot();
+            if (!sameWindow(snapshot) || !snapshot.keepToggle?.querySelector('input[type="checkbox"]')?.checked) {
+              Core.notifyStopped(this.id, '"해방 효과 유지" 선택을 확인하지 못했습니다.');
+              return;
+            }
+          }
+          if (!snapshot.rerollButton) {
+            if (!snapshot.costRadio) {
+              Core.notifyStopped(this.id, '"유지권 1개" 비용 선택 항목을 찾지 못했습니다.');
+              return;
+            }
+            if (snapshot.costRadio.getAttribute('aria-checked') !== 'true') snapshot.costRadio.click();
+            await Core.sleep(400);
+            snapshot = this.readSnapshot();
+            if (!sameWindow(snapshot) || snapshot.costRadio?.getAttribute('aria-checked') !== 'true' || !snapshot.rerollButton) {
+              Core.notifyStopped(this.id, '"유지권 1개" 선택과 "재부여 (유지권 1개)" 버튼을 확인하지 못했습니다.');
+              return;
+            }
+          }
+        }
+        if (!snapshot.newUi && snapshot.mode === 'initial' && !snapshot.rerollButton) {
           const card = snapshot.ticketLabel?.parentElement;
           const checkbox = snapshot.ticketLabel?.querySelector('input[type="checkbox"]');
           if (!card || !checkbox || checkbox.disabled) {
@@ -21868,7 +23196,22 @@
             return;
           }
         }
-        if (!snapshot.rerollButton || snapshot.rerollButton.disabled) {
+        if (snapshot.newUi && snapshot.rerollButton && !this.buttonReady(snapshot.rerollButton)) {
+          // the ChargingButton is disabled for a moment after each result
+          for (let i = 0; i < 15 && !Core.isRunCancelled(this.id, runId); i++) {
+            await Core.sleep(200);
+            snapshot = this.readSnapshot();
+            if (!snapshot || snapshot.dialog !== dialog || this.buttonReady(snapshot.rerollButton)) break;
+          }
+          if (Core.isRunCancelled(this.id, runId)) return;
+          if (!snapshot || snapshot.dialog !== dialog || snapshot.identity.name !== identity.name ||
+              snapshot.identity.detail !== identity.detail || snapshot.identity.type !== identity.type) {
+            Core.notifyStopped(this.id, '재부여 창 또는 대상 장비가 바뀌어 정지했습니다.');
+            return;
+          }
+        }
+        if (!snapshot.rerollButton || snapshot.rerollButton.disabled ||
+            (snapshot.newUi && !this.buttonReady(snapshot.rerollButton))) {
           Core.notifyStopped(this.id, '유지권 재부여 버튼을 사용할 수 없습니다.');
           return;
         }
@@ -21886,6 +23229,10 @@
           return;
         }
         this.cycleCount += 1;
+        if (typeof Core.logItemAction === 'function') {
+          Core.logItemAction(this.id, { stage: '해방 효과 재부여', item: '해방 효과 유지권', quantity: 1,
+            before: pending.tickets, after: snapshot.tickets, extra: identity.name });
+        }
         Core.log(this.id, `재부여 ${this.cycleCount}회: ${snapshot.candidate.map(row => `${row.grade} ${row.option}`).join(' / ')}`);
       }
     },
@@ -22039,13 +23386,16 @@
   }
 
   function shouldRunManualPreflight(options) {
-    // A user-initiated retry must not depend on an Operator update answer.
-    // The update path remains available for publication/activation work, but
-    // an empty, offline, or stale preflight result is advisory here rather
-    // than a gameplay stop gate.  Real execution guards stay in
-    // startModuleWithApprovedRuntime (target, active module, cleanup, and
-    // feature-specific confirmations).
-    return false;
+    // A user-initiated retry must not depend on an Operator update answer (2026-09-07): an empty, offline,
+    // timed-out or stale preflight result is advisory, never a gameplay stop gate (see the result handling).
+    // 2026-12-01 r51 (user 11/30 15:15 "매크로 돌릴때마다 체크해서. 버전이 낮으면 업데이트"): r49 added the mini PC
+    // release check to the Operator's preflight, but this function returned false, so a press never asked.
+    // With the Operator Bridge present the press asks again (advisory); the standalone userscript has no
+    // preflight function and starts directly as before.
+    // Only a user's press of a panel 시작 button ({ manual: true }); Daily steps and Operator-commanded runs (adapter
+    // runAutoHunt etc.) use the returned loop promise and never wait for a preflight.
+    if (!options?.manual || options.fromDaily || options.operatorPreflightApproved || Core.dailyActive) return false;
+    return typeof window.RanisOperatorManualPreflight === 'function';
   }
 
   function continueAfterManualPreflight(result) {
@@ -22258,12 +23608,46 @@
         Core.drainManualTerminalUpdate();
         return;
       }
-      if (!continueAfterManualPreflight(result)) {
-        const code = result?.code || 'OPERATOR_PREFLIGHT_REJECTED';
-        Core.moduleResults[moduleId] = { ok: false, message: `업데이트 확인 실패: ${code}`, at: Date.now() };
-        Core.log(moduleId, `최신 runtime 확인 실패(${code}) - 실행하지 않았습니다.`);
-        Core.showBanner(moduleId, `최신 runtime 확인 실패로 실행하지 않았습니다: ${code}`, false);
+      // 2026-11-30 r49 (user 15:15 "매크로 돌릴때마다 체크해서. 버전이 낮으면 업데이트"): on the main PC the Operator
+      // checks the mini PC's release at this press. While it installs the new one (the Operator restarts) the page
+      // waits and presses 시작 again by itself; the restarted Operator then answers BRIDGE_ACTIVATION_REQUIRED and
+      // the usual terminal update reloads this tab with the new Bridge and resumes the run once.
+      const miniWaitCodes = ['MINI_RELEASE_UPDATING', 'MINI_RELEASE_CHECKING'];
+      const operatorGoneCodes = ['OPERATOR_OFFLINE', 'OPERATOR_PREFLIGHT_TIMEOUT', 'OPERATOR_PREFLIGHT_UNAVAILABLE',
+        'OPERATOR_PREFLIGHT_ERROR', 'OPERATOR_PREFLIGHT_EMPTY'];
+      const waiting = Core.miniReleaseWait && Core.miniReleaseWait.moduleId === moduleId &&
+        Date.now() < Core.miniReleaseWait.until;
+      if (miniWaitCodes.includes(result?.code) || (waiting && operatorGoneCodes.includes(result?.code))) {
+        if (!waiting) Core.miniReleaseWait = { moduleId, until: Date.now() + 6 * 60 * 1000 };
+        const updating = result?.code === 'MINI_RELEASE_UPDATING' || waiting;
+        const text = updating
+          ? '미니PC 새 버전으로 Operator를 올리는 중입니다. 끝나면 자동으로 다시 시작합니다.'
+          : '미니PC 버전을 확인하는 중입니다. 곧 자동으로 다시 시작합니다.';
+        Core.log(moduleId, `${text} (${result?.code})`);
+        Core.showBanner(moduleId, text, true);
+        setTimeout(() => {
+          if (Core.activeModuleId || Core.dailyActive || (Modules[moduleId] && Modules[moduleId].running)) return;
+          Core.startModule(moduleId, options);
+        }, updating ? 15000 : 4000);
+        return;
+      }
+      if (result?.miniNotice) {
+        Core.log(moduleId, `미니PC 새 버전을 지금 적용하지 못해 현재 버전으로 실행합니다(${result.miniNotice}).`);
+      }
+      if (Core.miniReleaseWait && Core.miniReleaseWait.moduleId === moduleId) Core.miniReleaseWait = null;
+      if (result?.operatorRestartRequired || result?.code === 'OPERATOR_RESTART_REQUIRED') {
+        // the Bridge kept a one-shot resume for after the Operator restart; starting now would run twice
+        const code = result?.code || 'OPERATOR_RESTART_REQUIRED';
+        Core.moduleResults[moduleId] = { ok: false, message: `Operator 재시작 대기: ${code}`, at: Date.now() };
+        Core.log(moduleId, `Operator가 다시 켜진 뒤 이어서 실행합니다(${code}).`);
+        Core.showBanner(moduleId, 'Operator가 다시 켜진 뒤 이어서 실행합니다.', true);
         Core.updateModuleButtons();
+        return;
+      }
+      if (!continueAfterManualPreflight(result)) {
+        // 2026-09-07: advisory only - the run starts on the loaded version and the reason is logged
+        Core.log(moduleId, `업데이트 확인 응답 없음/거절(${result?.code || 'OPERATOR_PREFLIGHT_REJECTED'}) - 지금 버전으로 실행합니다.`);
+        startModuleWithApprovedRuntime(moduleId, options);
         return;
       }
       startModuleWithApprovedRuntime(moduleId, { ...options, operatorPreflightApproved: true });
@@ -22995,6 +24379,14 @@
         }
       };
 
+      // ⚠ 2026-11-22 메인2 긴급: 전투 화면에 남은 채 끝난(클리어·포기·도전 실패 아님) 전투는 서버에 in_progress로
+      // 남아 다음 보스 시작이 400으로 막힌다. 큐가 남은 보스를 건너뛰고 화면을 정리하도록 표시만 한다(포기하지 않음).
+      const markBattleLeftOpen = (reason) => {
+        if (/^\/personal-boss\/[^/]+$/.test(String(locationRef.pathname || '').replace(/\/$/, ''))) {
+          M.bossBattleLeftOpen = { label: entry.label, reason };
+        }
+      };
+
       const runAndReport = async () => {
         M.lastBattleTurnBudgetExhausted = null;
         try {
@@ -23007,6 +24399,9 @@
             M.uiLog(`⚠ "${entry.label}" 미완료 종료 화면: ${M.describeTurnStallState()}`);
           }
           const abandoned = !commonCleared && await abandonExhaustedBattle();
+          if (!commonCleared && !abandoned && !(result && (result.retryRequired || result.retryReason))) {
+            markBattleLeftOpen('미완료 종료');
+          }
           return {
             entered: true,
             cleared: commonCleared,
@@ -23026,6 +24421,9 @@
             M.uiLog(error && error.isUserStop
               ? `■ "${entry.label}" 사용자 정지 확인`
               : `⚠ "${entry.label}" 전투 중 오류: ${error.message}`);
+          }
+          if (!(error && error.isUserStop) && !(error && error.code === 'BOSS_BATTLE_FAILED')) {
+            markBattleLeftOpen(error.message);
           }
           return { entered: true, cleared: false };
         }
@@ -23670,36 +25068,88 @@
     M.runVineWraithMartial = async ({
       maxDefenseTurns = 30,
       maxDealRounds = 20,
+      firstAttackMaxTurns = 8,
+      laterAttackMaxTurns = 25,
+      loopHpThreshold = 0.25,
     } = {}) => {
       const bossLabel = '지하의 망령';
       const log = [];
       const push = (s) => { log.push(s); if (M.uiLog) M.uiLog(s); };
       const stance = async () => (await M.getValidBossStance(bossLabel)).stance;
+
+      // 2026-11-30 r43 (돈땃쥐미 12:32): 아침에 큐가 멈추며 남긴 전투(23/150턴)를 "계속하기"로 이어받아
+      // 새 전투처럼 첫 사이클부터 돌렸다. 이어받은 전투는 자세·사망 수(망령 최대 사망 2회)를 알 수 없으니
+      // 새 도전으로 다시 시작한다(같은 즉시 재도전 helper).
+      // 전투 화면이 막 열려 턴 표시가 아직 없을 수 있어 잠깐 기다려 읽는다(리뷰: 한 번만 읽으면 놓침).
+      const readShown = () => (typeof M.readDisplayedBattleTurn === 'function' ? M.readDisplayedBattleTurn() : null);
+      const shownAtStart = typeof M.waitFor === 'function' ? await M.waitFor(readShown, 6000, 200) : readShown();
+      if (!shownAtStart) push('⚠ 시작 때 전투 턴 표시를 읽지 못함 - 이어받은 전투인지 확인 못 하고 진행');
+      if (shownAtStart && shownAtStart.current > 0) {
+        push(`↻ 이어받은 전투(${shownAtStart.current}/${shownAtStart.max}턴) - 자세·사망 수를 알 수 없어 새 도전으로 시작`);
+        await M.retryCurrentBossChallenge(bossLabel, { hard: false });
+      }
       const turnBudget = M.createBattleTurnBudget();
+
+      // r43: 자세 대기 1턴마다 HP를 본다(마술 망령 safeTurn과 같은 방식). 전에는 단계 시작에만 봐서
+      // 수비 최대 30턴·공격 최대 8턴 동안 HP를 보지 않았다(망령은 사망 2회면 "도전 실패").
+      // 회복은 피해를 주지 않으니 수비→공격 조건(3턴 주는 피해 100 이하)을 해치지 않는다.
+      // 회복할 턴이 모자라면(150턴 끝) 오류 대신 false — 공통 runner가 포기해 깎은 만큼 보상을 받는다
+      // (리뷰: 루프 안 회복이 늘어 throw 경로가 늘었음. 마술 recoverUntilSafe와 같은 처리).
+      const recover = async (threshold, inclusive = true) => {
+        try {
+          await M.martialRecover(threshold, push, inclusive, turnBudget);
+          return true;
+        } catch (error) {
+          if (M.lastBattleTurnBudgetExhausted) return false;
+          throw error;
+        }
+      };
+      const oneTurn = async () => {
+        if (!(await recover(loopHpThreshold))) return false;
+        return turnBudget.spend(1, () => M.clickTurn(1));
+      };
+      // r43: 첫 사이클 공격 전환 뒤의 실패는 진행 중으로 남기지 않고 포기해 깎은 만큼 보상을 받는다
+      // (남기면 다음 실행이 이어받은 전투로 보고 새 도전을 시작해 그 진행이 보상 없이 사라짐).
+      // 턴 예산이 다 된 경우는 공통 runner가 같은 포기를 한다.
+      const giveUp = async (why) => {
+        if (M.lastBattleTurnBudgetExhausted || typeof M.abandonCurrentBossAttempt !== 'function') return { log, cleared: false };
+        push(`🏳 ${why} - 포기해 깎은 만큼 보상 확보`);
+        try {
+          await M.abandonCurrentBossAttempt();
+          push('🏳 포기 완료 - 보상은 목록에서 수령');
+        } catch (error) {
+          push(`⚠ 포기 실패: ${error.message}`);
+        }
+        return { log, cleared: false, abandoned: true };
+      };
 
       const defenseToAttack = async () => {
         await M.applyBossPreset('수비');
-        await M.martialRecover(0.25, push, true, turnBudget);
+        if (!(await recover(0.25))) return false;
         const before = await stance();
         let observed = before;
         for (let n = 1; n <= maxDefenseTurns; n++) {
-          if (!(await turnBudget.spend(1, () => M.clickTurn(1)))) return false;
+          if (!(await oneTurn())) return false;
           observed = await stance();
-          if (observed !== before) return true;
+          if (observed !== before) {
+            push(`[수비→공격] ${n}턴`);
+            return true;
+          }
         }
+        push(`[수비→공격] ${maxDefenseTurns}턴 안에 전환 안 됨`);
         return false;
       };
 
-      const attackToDefense = async () => {
+      const attackToDefense = async (maxTurns) => {
         await M.applyBossPreset('공격');
-        await M.martialRecover(0.25, push, true, turnBudget);
+        if (!(await recover(0.25))) return false;
         await M.useScrolls(['방어']);
         const before = await stance();
         if (!(await turnBudget.spend(5, () => M.clickTurn(5)))) return false;
         let used = 5;
         let observed = await stance();
-        while (observed === before && used < 8) {
-          if (!(await turnBudget.spend(1, () => M.clickTurn(1)))) return false;
+        while (observed === before && used < maxTurns) {
+          if (!(await oneTurn())) return false;
           used++;
           observed = await stance();
         }
@@ -23712,25 +25162,29 @@
       if (!(await turnBudget.spend(10, () => M.clickTurn(10)))) return { log, cleared: false };
       await M.applyBossPreset('극딜');
       if (!(await turnBudget.spend(5, () => M.clickTurn(5)))) return { log, cleared: false };
-      if (!(await attackToDefense())) return { log, cleared: false, retryRequired: true };
-      if (!(await defenseToAttack())) return { log, cleared: false };
+      if (!(await attackToDefense(firstAttackMaxTurns))) return { log, cleared: false, retryRequired: true };
+      if (!(await defenseToAttack())) return giveUp('첫 사이클 수비→공격 전환 실패');
 
       // 공격+집중 3회와 방어 3회를 교대로 사용하면, 첫 방어를 포함해 총 10장.
       for (let cycle = 1; cycle <= 3; cycle++) {
         await M.applyBossPreset('기력발산');
+        // r43: 수비 대기 뒤 HP가 낮은 채 10턴을 한 번에 보내지 않는다(필요할 때만 회복, 50% 이하).
+        if (!(await recover(0.5))) return { log, cleared: false };
         if (!(await turnBudget.spend(10, () => M.clickTurn(10)))) return { log, cleared: false };
-        await M.martialRecover(0.75, push, true, turnBudget);
+        if (!(await recover(0.75))) return { log, cleared: false };
         await M.useScrolls(['공격', '집중']);
         await M.applyBossPreset('극딜');
         if (!(await turnBudget.spend(5, () => M.clickTurn(5)))) return { log, cleared: false };
-        if (!(await attackToDefense())) return { log, cleared: false, retryRequired: true };
-        if (!(await defenseToAttack())) return { log, cleared: false };
+        // r43 (돈땃쥐미 07:36 84/150턴): 뒤 사이클의 전환 실패를 "첫 사이클 실패"로 보고 새 도전을 시작해
+        // 84턴 진행을 버렸다. 뒤 사이클은 마술처럼 25턴까지 기다리고, 그래도 안 되면 재도전 없이 포기한다.
+        if (!(await attackToDefense(laterAttackMaxTurns))) return giveUp(`${cycle + 1}사이클 공격→수비 전환 실패`);
+        if (!(await defenseToAttack())) return giveUp(`${cycle + 1}사이클 수비→공격 전환 실패`);
       }
 
       await M.applyBossPreset('스크롤 이후');
       let state = await M.getValidHpMpNumbers();
       for (let r = 1; state.boss.hp.cur > 0 && r <= maxDealRounds; r++) {
-        await M.martialRecover(0.7, push, false, turnBudget);
+        if (!(await recover(0.7, false))) break;
         if (!(await turnBudget.spend(5, () => M.clickTurn(5)))) {
           push('⛔ 실제 150턴 예산 소진 - 전투 중단');
           break;
@@ -26452,11 +27906,15 @@
     return true;
   };
   // 인벤토리 행 보유 수량(둘째 칸 또는 첫 칸 꼬리 x수량)과, 지금 화면에서 그 이름 행들의 보유 합(core.js와 같은 규칙).
+  // 2026-11-21: 둘째 칸과 첫 칸 꼬리가 둘 다 있는데 다르면 null(core.js Core.inventoryRowCount와 같은 규칙).
   M.inventoryRowCount = (tr) => {
     const cells = tr && typeof tr.querySelectorAll === 'function' ? [...tr.querySelectorAll('td')] : [];
     const second = M.normalizeItemName(cells[1] ? cells[1].textContent : '');
-    const match = second.match(/^x?\s*([\d,]+)\s*개?$/) || M.normalizeItemName(cells[0] ? cells[0].textContent : '').match(/[xX×]\s*([\d,]+)$/);
-    return match ? Number(match[1].replace(/,/g, '')) : null;
+    const toCount = (match) => (match ? Number(match[1].replace(/,/g, '')) : null);
+    const cell = toCount(second.match(/^x?\s*([\d,]+)\s*개?$/));
+    const tail = toCount(M.normalizeItemName(cells[0] ? cells[0].textContent : '').match(/[xX×]\s*([\d,]+)$/));
+    if (cell !== null && tail !== null && cell !== tail) return null;
+    return cell !== null ? cell : tail;
   };
   M.visibleItemCount = (itemName) => {
     const rows = M.queryAll('tr').filter((tr) => typeof tr.querySelector === 'function' && tr.querySelector('td') && M.isVisible(tr));
@@ -27058,11 +28516,23 @@
     return [...dialog.querySelectorAll('button')].find((b) => b.textContent.trim() === '확인' && M.isVisible(b)) || null;
   };
 
+  // "전투 기록 (N)" 제목의 N(기록용). 읽지 못하면 null.
+  M.readBattleLogCount = () => {
+    const marker = M.queryAll('*').find((el) => el.children.length === 0 && M.isVisible(el) &&
+      /^전투 기록 \(\d+\)/.test(el.textContent.trim()));
+    const match = marker && marker.textContent.trim().match(/^전투 기록 \((\d+)\)/);
+    return match ? parseInt(match[1], 10) : null;
+  };
+
+  // ⚠ 2026-11-21~22(와이파이 임시 연결): 클릭 뒤 10초 동안 턴 표시·HP가 그대로라 중단했다(룰루비데 망령 21:55,
+  // 앙마 망령 09:26, 연이 엔트 11:20, 라시에 정화자 11:25 — 화면 기록 "턴표시=14 / 150 턴 … 열린 모달 없음").
+  // 응답이 늦은 것일 수 있으니 같은 화면에서 이만큼 더 다시 읽는다. 다시 누르지는 않는다(중복 공격 방지 그대로).
+  M.TURN_ADVANCE_EXTRA_WAIT_MS = 20000;
   M.waitForBattleTurnAdvance = async (beforeTurn, actionLabel) => {
     if (!beforeTurn) {
       throw new Error(`${actionLabel} 전 현재 전투 턴을 읽지 못해 클릭을 중단합니다.`);
     }
-    const advanced = await M.waitFor(() => {
+    const readAdvance = () => {
       const shown = M.readDisplayedBattleTurn();
       if (shown && shown.current > beforeTurn.current) return shown;
       if (typeof M.findBossClearPopup === 'function' && M.findBossClearPopup()) {
@@ -27070,7 +28540,23 @@
       }
       if (M.findBossFailureDialogConfirm()) return { failed: true };
       return null;
-    }, 10000, 150);
+    };
+    const logAtStart = M.readBattleLogCount();
+    let advanced = await M.waitFor(readAdvance, 10000, 150);
+    if (!advanced && M.TURN_ADVANCE_EXTRA_WAIT_MS > 0) {
+      if (M.uiLog) {
+        M.uiLog(`⏳ ${actionLabel} 뒤 10초 동안 턴 증가 미확인 — 다시 누르지 않고 ` +
+          `${Math.round(M.TURN_ADVANCE_EXTRA_WAIT_MS / 1000)}초 더 같은 화면을 읽음`);
+      }
+      advanced = await M.waitFor(readAdvance, M.TURN_ADVANCE_EXTRA_WAIT_MS, 300);
+      if (M.uiLog) {
+        const logNow = M.readBattleLogCount();
+        const logText = `전투 기록 ${logAtStart ?? '?'}→${logNow ?? '?'}`;
+        M.uiLog(advanced
+          ? `✓ ${actionLabel} 뒤 늦게 결과 확인(${logText}) — 계속 진행`
+          : `   추가 확인에도 턴 증가 없음(${logText})`);
+      }
+    }
     if (advanced && advanced.failed) {
       // 사망과 턴 한도를 구분할 기록이 없었다(2026-10-08 달빛뱁새 정화자: 스크롤 1초 뒤 실패창).
       // 결과창을 닫기 전에 턴 표시·HP·창 문구를 남긴다(기록 전용).
@@ -28465,6 +29951,88 @@
     if (!arrived) throw new Error('개인 보스 목록 복귀 실패');
   };
 
+  // ⚠ 2026-11-22 메인2 긴급(달빛뱁새 10:49 "프리셋 이름 못찾음: 어둠 딜" 뒤 "전투" 메뉴 못찾음, 라시에 11:25 다음 보스
+  // 400 뒤 심층던전·던전 실패): 보스를 중간에 멈춘 뒤 게임 창(프리셋 패널·확인창·메뉴)이 열린 채 남으면 MUI가 나머지
+  // 화면에 aria-hidden을 걸고 M.isVisible·Core.isElementVisible이 상단 메뉴를 "없음"으로 읽어, 던전·아레나·자동사냥·
+  // 퀘스트가 모두 "메뉴 못찾음"으로 실패했다(11/18 미나·라시에 포기 확인창도 같은 연쇄). 열린 창은 취소·닫기(없으면
+  // Escape)로만 닫는다. 확인·포기·도전·사용은 누르지 않는다(포기는 사용자 결정, 전투는 서버에 그대로 남는다). 예외는
+  // 이미 끝난 전투의 "도전 실패" 결과창으로, 기존처럼 확인으로 닫는다. 전투 화면이면 상단 메뉴로 보스 목록에 나간 뒤
+  // 상단 "전투" 메뉴가 보이는지 확인한다.
+  M.isOnBattleRoute = () => /^\/personal-boss\/[^/]+$/.test(location.pathname.replace(/\/$/, ''));
+  M.SAFE_CLOSE_LABELS = ['취소', '닫기'];
+  M.findSafeOverlayClose = () => {
+    const overlays = M.queryAll('[role="dialog"], [role="presentation"]').filter(M.isVisible);
+    for (const overlay of overlays) {
+      const button = [...overlay.querySelectorAll('button')].find((b) => M.isVisible(b) &&
+        M.SAFE_CLOSE_LABELS.includes(b.textContent.trim()));
+      if (button) return button;
+    }
+    return null;
+  };
+  M.findEscapableOverlay = () =>
+    M.queryAll('[role="dialog"], [role="menu"], [role="presentation"]').filter(M.isVisible)
+      .find((overlay) => !(overlay.className && String(overlay.className).includes('MuiSnackbar'))) || null;
+  M.leaveBattleScreenAfterAbort = async (reason = '') => {
+    const navVisible = () => !!M.findButtonByText('전투');
+    const presetOpen = () => { try { return M.isBossPresetPanelOpen(); } catch (_) { return false; } };
+    if (!M.isOnBattleRoute() && !presetOpen() && navVisible()) return { ok: true, skipped: true };
+    if (M.uiLog) {
+      M.uiLog(`↩ 보스 중단 뒤 정리 시작${reason ? `(${reason})` : ''}: path=${location.pathname} / ` +
+        `프리셋패널=${presetOpen() ? '열림' : '닫힘'} / ${M.describeOpenDialogs()} / 상단메뉴=${navVisible() ? '보임' : '안 보임'}`);
+    }
+    const stoppedBy = (error) => !!((error && error.isUserStop) || M.stopRequested);
+    try {
+      if (presetOpen()) await M.closeBossPresetPanelAndWait();
+    } catch (error) {
+      if (stoppedBy(error)) return { ok: false, stopped: true };
+      if (M.uiLog) M.uiLog(`   프리셋 패널 닫기 실패: ${error.message}`);
+    }
+    for (let round = 0; round < 3; round++) {
+      if (M.stopRequested) return { ok: false, stopped: true };
+      if (navVisible() && !M.findSafeOverlayClose() && !M.findBossFailureDialogConfirm()) break;
+      try {
+        if (M.findBossFailureDialogConfirm()) {
+          if (M.uiLog) M.uiLog('   끝난 전투의 "도전 실패" 결과창 닫기: "확인"');
+          await M.clickConfirmSettled(() => M.findBossFailureDialogConfirm());
+          await M.waitFor(() => (M.findBossFailureDialogConfirm() ? null : true), 4000, 200);
+          continue;
+        }
+        const close = M.findSafeOverlayClose();
+        if (close) {
+          if (M.uiLog) M.uiLog(`   열린 창 닫기: "${close.textContent.trim()}"`);
+          close.click();
+          await M.waitFor(() => (close.isConnected && M.isVisible(close) ? null : true), 4000, 200);
+          continue;
+        }
+        const overlay = M.findEscapableOverlay();
+        if (!overlay) break;
+        if (M.uiLog) M.uiLog('   닫기 버튼 없는 창에 Escape');
+        overlay.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        await M.waitFor(() => (overlay.isConnected && M.isVisible(overlay) ? null : true), 3000, 200);
+      } catch (error) {
+        if (stoppedBy(error)) return { ok: false, stopped: true };
+        if (M.uiLog) M.uiLog(`   열린 창 닫기 실패: ${error.message}`);
+        break;
+      }
+    }
+    if (M.stopRequested) return { ok: false, stopped: true };
+    if (M.isOnBattleRoute()) {
+      try {
+        await M.goToBossListViaMenu();
+      } catch (error) {
+        if (stoppedBy(error)) return { ok: false, stopped: true };
+        if (M.uiLog) M.uiLog(`   전투 화면에서 보스 목록으로 나가기 실패: ${error.message}`);
+      }
+    }
+    const ok = !!(await M.waitFor(() => (navVisible() ? true : null), 5000, 250));
+    if (M.uiLog) {
+      const after = `path=${location.pathname} / ${M.describeOpenDialogs()}`;
+      M.uiLog(ok ? `✓ 보스 정리 끝 — 상단 메뉴 보임(${after}) → 다음 단계로`
+        : `⚠ 보스 정리 뒤에도 상단 메뉴를 확인하지 못함(${after})`);
+    }
+    return { ok };
+  };
+
   // ⚠ 버그 수정(2026-08): 이 파일은 두 개의 독립된 IIFE로 구성되어 있고,
   // Core는 첫 번째 IIFE(자동사냥 등)의 지역 변수라서 두 번째 IIFE인 보스
   // 모듈(M)에서는 절대 접근할 수 없다(실전 확인: "Core is not defined"로
@@ -28595,11 +30163,23 @@
     );
     if (!arrivedShop) throw new Error('아이템 상점으로 진입하지 못했습니다.');
 
-    const otherTab = await M.waitFor(() => M.findButtonByText('기타'), 8000);
+    // 2026-11-30 r44: 상점 탭은 [role="tab"](aria-selected). 정확히 하나인 "기타" 탭만 누르고 선택을 확인한다.
+    const findOtherTab = () => {
+      const tabs = M.queryAll('[role="tab"]').filter((t) => t.textContent.trim() === '기타' && M.isVisible(t));
+      if (tabs.length) return tabs.length === 1 ? tabs[0] : null;
+      return M.findButtonByText('기타');
+    };
+    const otherTab = await M.waitFor(findOtherTab, 8000);
     if (!otherTab) throw new Error('아이템 상점 "기타" 탭을 찾지 못했습니다.');
-    await M.humanPause(500, 900);
-    M.throwIfStopped();
-    otherTab.click();
+    if (otherTab.getAttribute('aria-selected') !== 'true') {
+      await M.humanPause(500, 900);
+      M.throwIfStopped();
+      otherTab.click();
+    }
+    if (otherTab.getAttribute('role') === 'tab' &&
+        !(await M.waitFor(() => (findOtherTab()?.getAttribute('aria-selected') === 'true' ? true : null), 5000, 200))) {
+      throw new Error('아이템 상점 "기타" 탭이 선택된 것을 확인하지 못했습니다(구매하지 않음).');
+    }
 
     // 2026-11-18(r9): 행은 이름이 정확히 그 돌인 행만(포함 일치 금지), 확정은 "아이템 구매 확인" 창 안에 그 돌 이름이
     // 적힌 창의 "구매" 하나만 누른다(예전: "구매"가 있는 아무 열린 창).
@@ -28626,14 +30206,29 @@
       return buyDialog ? M.findOnlyButtonIn(buyDialog, '구매') : null;
     };
     const confirmBtn = await M.waitFor(findBuyConfirm, 6000);
-    if (!confirmBtn) throw new Error(`"${stoneName}" 이름이 적힌 구매 확인창을 찾지 못했습니다(구매하지 않음).`);
+    if (!confirmBtn) {
+      await M.cancelOnlyOpenDialog();   // r44: 열린 창 하나(그 구매 창)는 "취소"로 닫고 멈춘다
+      throw new Error(`"${stoneName}" 이름이 적힌 구매 확인창을 찾지 못했습니다(구매하지 않음).`);
+    }
     const dialogText = String(buyDialog && buyDialog.textContent || '');
     const gold = Number(((dialogText.match(/보유\s*골드\s*([\d,]+)\s*G/) || [])[1] || '').replace(/,/g, '')) || null;
     const cost = Number(((dialogText.match(/구매\s*비용[\s\S]*?-([\d,]+)\s*G/) || [])[1] || '').replace(/,/g, '')) || null;
+    // r44: 가격·보유 골드를 읽지 못했거나 모자라거나 "구매"가 눌리지 않으면 그 창의 "취소"만 누르고 멈춘다.
+    const refuse = (why) => {
+      const cancel = M.findOnlyButtonIn(buyDialog, '취소');
+      if (cancel) cancel.click();
+      throw new Error(`"${stoneName}" ${why} - 구매하지 않고 멈춥니다.`);
+    };
+    if (gold === null || cost === null) refuse('구매 창에서 보유 골드·가격을 읽지 못했습니다');
+    if (cost > gold) refuse(`골드가 모자랍니다(보유 ${gold.toLocaleString('ko-KR')} G < 가격 ${cost.toLocaleString('ko-KR')} G)`);
+    if (confirmBtn.disabled) refuse('구매 버튼이 눌리지 않는 상태입니다');
     await M.humanPause(600, 1100);
     M.throwIfStopped();
     if (!(await M.clickConfirmSettled(findBuyConfirm))) {
       throw new Error(`"${stoneName}" 구매 확인 버튼이 누르기 직전에 사라졌습니다(구매하지 않음).`);
+    }
+    if (!(await M.waitFor(() => (M.findItemDialog('아이템 구매 확인', (d) => M.hasExactItemNameIn(d, stoneName)) ? null : true), 6000, 200))) {
+      throw new Error(`"${stoneName}" 구매 확인창이 닫히지 않았습니다 - 산 것을 확인하지 못해 멈춥니다.`);
     }
     await M.humanPause(1000, 1600);
     if (M.uiLog) M.uiLog(`${stoneName} 상점에서 구매 완료 (${M.ELEMENT_TO_TOWN[targetElement]})`);
@@ -28641,14 +30236,188 @@
       before: gold, after: gold !== null && cost !== null ? gold - cost : null, extra: `비용 ${cost !== null ? cost.toLocaleString('ko-KR') : '?'} G(창 표시)` });
   };
 
+  // 2026-11-30 r39: 11/29 패치 카드형 인벤토리에서 속성의 돌을 쓴다(Core.useElementStoneOnCards와 같은 규칙, 보스 엔진은 별도
+  // IIFE라 따로 둔다). 실화면 11/30 06:24 야근시러: 카드 [data-item-id], 이름 .item-card-name p, 수량 <div><span>N</span>개</div>,
+  // 버튼 aria-label "<이름> 사용", 확인창 "아이템 사용"·"<이름>을 사용하시겠습니까?"·취소/확인·수량 칸 없음.
+  // 이름·버튼은 정확히 같을 때만, 돌이 없거나 확인하지 못하면 사지도 쓰지도 않고 멈춘다(새 화면 상점 구매는 확인 전).
+  M.inventoryLayout = () => (
+    location.pathname.replace(/\/$/, '') !== '/inventory' ? null
+      : M.queryAll('[data-item-id], [role="tablist"][aria-label="아이템 종류"]').some((el) => M.isVisible(el)) ? 'cards'
+        : M.queryAll('tr').some((tr) => tr.querySelector('td') && M.isVisible(tr)) ? 'table' : null);
+  M.visibleInventoryCards = () => M.queryAll('[data-item-id]').filter((el) => M.isVisible(el));
+  M.inventoryCardItemName = (card) => {
+    const names = card && typeof card.querySelectorAll === 'function' ? [...card.querySelectorAll('.item-card-name p')] : [];
+    return names.length === 1 ? M.normalizeItemName(names[0].textContent) : '';
+  };
+  M.inventoryCardCount = (card) => {
+    if (!card || typeof card.querySelectorAll !== 'function') return null;
+    const hits = [...card.querySelectorAll('div')].filter((el) => /^[\d,]+\s*개$/.test(M.normalizeItemName(el.textContent)));
+    if (hits.length !== 1) return null;
+    const value = Number(M.normalizeItemName(hits[0].textContent).replace(/개$/, '').replace(/[,\s]/g, ''));
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  };
+  M.visibleCardItemCount = (itemName) => {
+    const cards = M.visibleInventoryCards();
+    if (!cards.length) return null;
+    const wanted = M.normalizeItemName(itemName);
+    let total = 0;
+    for (const card of cards) {
+      if (M.inventoryCardItemName(card) !== wanted) continue;
+      const count = M.inventoryCardCount(card);
+      if (count === null) return null;
+      total += count;
+    }
+    return total;
+  };
+  M.openCardInventoryConsumables = async (purpose) => {
+    const consumableTab = () => {
+      const lists = M.queryAll('[role="tablist"][aria-label="아이템 종류"]').filter((el) => M.isVisible(el));
+      if (lists.length !== 1) return null;
+      const tabs = [...lists[0].querySelectorAll('[role="tab"]')].filter((tab) => String(tab.textContent || '').trim() === '소모품');
+      return tabs.length === 1 ? tabs[0] : null;
+    };
+    const tab = await M.waitFor(() => consumableTab(), 8000, 200);
+    if (!tab) throw new Error(`카드형 인벤토리에서 소모품 탭을 하나로 찾지 못해 "${purpose}"을 쓰지 않고 멈춥니다.`);
+    if (tab.getAttribute('aria-selected') !== 'true') {
+      await M.humanPause(600, 1100);
+      M.throwIfStopped();
+      const fresh = consumableTab();
+      if (!fresh || !M.isVisible(fresh)) throw new Error(`소모품 탭을 열지 못해 "${purpose}"을 쓰지 않고 멈춥니다.`);
+      fresh.click();
+      await M.humanPause(700, 1300);
+    }
+    const selected = await M.waitFor(() => (consumableTab()?.getAttribute('aria-selected') === 'true' ? true : null), 5000, 200);
+    if (!selected) throw new Error(`소모품 탭이 열린 것을 확인하지 못해 "${purpose}"을 쓰지 않고 멈춥니다.`);
+    await M.ensureConsumableCategoryAll(purpose);
+    const rendered = await M.waitFor(() => (M.visibleInventoryCards().length ? true : null), 6000, 200);
+    if (!rendered) throw new Error(`소모품 카드 목록이 6초 안에 보이지 않아 "${purpose}"을 확인하지 못했습니다 - 사지도 쓰지도 않고 멈춥니다.`);
+    await M.goInventoryFirstPage(purpose);
+    return true;
+  };
+  M.findCardItemUseButton = async (itemName) => {
+    const wanted = M.normalizeItemName(itemName);
+    const currentPageLabel = () => {
+      const now = M.queryAll('button').find((b) => /^page\s+\d+$/.test(b.getAttribute('aria-label') || '') && M.isVisible(b));
+      return now ? now.getAttribute('aria-label') : null;
+    };
+    for (let page = 1; page <= 20; page++) {
+      M.throwIfStopped();
+      const cards = M.visibleInventoryCards().filter((card) => M.inventoryCardItemName(card) === wanted);
+      for (const card of cards) {
+        const buttons = [...card.querySelectorAll('button')].filter((button) =>
+          button.getAttribute('aria-label') === `${wanted} 사용` && String(button.textContent || '').trim() === '사용' && M.isVisible(button));
+        if (buttons.length !== 1) throw new Error(`"${wanted}" 카드의 사용 버튼을 하나로 확정하지 못했습니다(누르지 않음).`);
+        if (buttons[0].disabled || buttons[0].getAttribute('aria-disabled') === 'true') continue;
+        return { button: buttons[0], card };
+      }
+      if (cards.length) throw new Error(`"${wanted}" 카드의 사용 버튼이 비활성이라 쓰지 않고 멈춥니다.`);
+      const next = M.queryAll('button').find((button) =>
+        button.getAttribute('aria-label') === 'Go to next page' && !button.disabled && M.isVisible(button));
+      if (!next) return null;
+      const beforeLabel = currentPageLabel();
+      await M.humanPause(500, 900);
+      M.throwIfStopped();
+      next.click();
+      const moved = await M.waitFor(() => {
+        const label = currentPageLabel();
+        return label && label !== beforeLabel ? true : null;
+      }, 5000, 200);
+      if (!moved) throw new Error(`"${wanted}" 찾는 중 다음 페이지로 넘어간 것을 확인하지 못했습니다 - 쓰지 않고 멈춥니다.`);
+      await M.humanPause(400, 700);
+    }
+    throw new Error(`"${wanted}"을 20페이지 안에서 확인하지 못했습니다 - 쓰지 않고 멈춥니다.`);
+  };
+  M.cancelOnlyOpenDialog = async () => {
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter((d) =>
+      !d.closest('#lrm-panel') && !d.closest('#lrm-banner') && M.isVisible(d));
+    if (dialogs.length !== 1) return false;
+    const cancel = M.findOnlyButtonIn(dialogs[0], '취소');
+    if (!cancel) return false;
+    await M.humanPause(300, 600);
+    cancel.click();
+    return true;
+  };
+  M.useElementStoneOnCards = async (element) => {
+    const stoneName = `${element}의 돌`;
+    await M.openCardInventoryConsumables(stoneName);
+    let found = await M.findCardItemUseButton(stoneName);
+    if (!found) {
+      // r44 (사용자 11/30 14:28 "돌이 없으면 사서 하는거잖아"): 패치 전처럼 상점에서 정확히 그 돌 1개를 사고, 카드형
+      // 인벤토리에서 1개 이상 보이는지 다시 확인한 뒤 쓴다.
+      if (M.uiLog) M.uiLog(`인벤토리(카드형)에 "${stoneName}"이 없음 → 상점에서 1개 구매`);
+      await M.buyElementStoneAtTown(element);
+      await M.openCharacterMenuItem('인벤토리');
+      if ((await M.waitFor(() => M.inventoryLayout(), 6000, 200)) !== 'cards') {
+        throw new Error(`"${stoneName}" 구매 뒤 인벤토리(카드형) 화면을 확인하지 못했습니다 - 쓰지 않고 멈춥니다.`);
+      }
+      await M.openCardInventoryConsumables(stoneName);
+      found = await M.findCardItemUseButton(stoneName);
+      const bought = found ? M.inventoryCardCount(found.card) : null;
+      if (!found || bought === null || bought < 1) {
+        throw new Error(`"${stoneName}" 구매 뒤에도 인벤토리(카드형)에서 보이지 않습니다 - 쓰지 않고 멈춥니다 (ELEMENT_STONE_MISSING).`);
+      }
+      if (M.uiLog) M.uiLog(`"${stoneName}" 구매 확인: 인벤토리 0 → ${bought}개`);
+    }
+    const countBefore = M.inventoryCardCount(found.card);
+    if (countBefore === null || countBefore < 1) {
+      throw new Error(`"${stoneName}" 카드의 보유 수량을 읽지 못했습니다(${countBefore === null ? '?' : countBefore}) - 쓰지 않고 멈춥니다.`);
+    }
+    const totalBefore = M.visibleCardItemCount(stoneName);
+    await M.humanPause(900, 1600);
+    M.throwIfStopped();
+    if (!found.button.isConnected || !M.isVisible(found.button) || found.button.disabled) {
+      throw new Error(`"${stoneName}" 사용 버튼이 클릭 직전에 사라졌습니다(누르지 않음).`);
+    }
+    found.button.click();
+    const stoneDialog = () => M.findItemDialog('', (d) => M.dialogAsksToUse(d, stoneName));
+    const findUseConfirm = () => {
+      const dialog = stoneDialog();
+      return dialog ? M.findOnlyButtonIn(dialog, '확인') : null;
+    };
+    if (!(await M.waitFor(findUseConfirm, 6000))) {
+      await M.cancelOnlyOpenDialog();
+      throw new Error(`"${stoneName}"을 사용하겠냐고 묻는 확인창을 찾지 못했습니다(누르지 않고 멈춤).`);
+    }
+    // 실화면: 수량 칸 없음(1개). 칸이 있으면 몇 개가 쓰일지 모르므로 취소하고 멈춘다.
+    const dialog = stoneDialog();
+    const numberInputs = dialog ? [...dialog.querySelectorAll('input')] : [];
+    if (!dialog || numberInputs.length) {
+      await M.cancelOnlyOpenDialog();
+      throw new Error(`"${stoneName}" 확인창에 수량 칸이 있어 몇 개가 쓰일지 모릅니다 - 취소하고 멈춥니다.`);
+    }
+    await M.humanPause(700, 1200);
+    M.throwIfStopped();
+    if (!(await M.clickConfirmSettled(findUseConfirm))) {
+      throw new Error(`"${stoneName}" 사용 확인 버튼이 누르기 직전에 사라졌습니다(누르지 않음).`);
+    }
+    await M.humanPause(1200, 1800);
+    if (!(await M.waitFor(() => (stoneDialog() ? null : true), 6000, 250))) {
+      throw new Error(`"${stoneName}" 확인을 누른 뒤에도 확인창이 닫히지 않았습니다 - 다시 누르지 않고 멈춥니다.`);
+    }
+    let countAfter = null;
+    await M.waitFor(() => { countAfter = M.visibleCardItemCount(stoneName); return countAfter !== null && countAfter !== totalBefore ? true : null; }, 4000, 250);
+    M.logItemAction({ stage: '보스 속성 맞추기', item: stoneName, quantity: 1, before: totalBefore, after: countAfter });
+    if (countAfter !== null && countAfter === totalBefore) {
+      throw new Error(`"${stoneName}" 확인을 누른 뒤에도 보유 수량이 그대로입니다(${totalBefore}) - 쓴 것을 확인하지 못해 멈춥니다.`);
+    }
+    return true;
+  };
+
   M.useElementStone = async (element) => {
     M.throwIfStopped();
     const stoneName = `${element}의 돌`;
+    // r39: 11/29 패치 카드형 화면이면 카드 흐름(상점 구매 없음). 예전 표 화면은 아래 그대로(표가 아니면 아래 확인이 멈춘다).
+    await M.openCharacterMenuItem('인벤토리');
+    if ((await M.waitFor(() => M.inventoryLayout(), 6000, 200)) === 'cards') return M.useElementStoneOnCards(element);
 
     // 인벤토리 소모품 탭에서 "{돌}의 돌" 행을 찾아 사용 버튼을 반환한다.
     // 못 찾으면 null. 페이지네이션까지 뒤진다.
     const findUseButtonInInventory = async () => {
       await M.openCharacterMenuItem('인벤토리');
+      // 2026-11-30 r38: 11/29 패치로 인벤토리가 카드형(data-item-id)이 되었다. 카드 화면이면 표 기준 검색이 "없음 = 상점
+      // 구매"로 가므로 아무것도 누르지 않고 멈춘다(Core.assertTableInventoryLayout과 같은 규칙).
+      const layout = await M.waitFor(() => M.inventoryLayout(), 6000, 200);
+      if (layout !== 'table') throw new Error(`${layout === 'cards' ? '인벤토리 화면이 바뀌어(11/29 패치, 카드형)' : '인벤토리 화면 모양을 확인하지 못해'} "${stoneName}" 자동 사용을 멈춥니다 - 아무것도 쓰거나 사지 않음 (INVENTORY_LAYOUT_CHANGED)`);
       const consumableTab = await M.waitFor(
         () => M.queryAll('[role="tab"], button')
           .find((el) => el.textContent.trim() === '소모품' && M.isVisible(el)),
@@ -29759,6 +31528,7 @@
       };
       localStorage.setItem(QUEUE_KEY, JSON.stringify(q));
       M.bossQueueOutcome = { cleared: [], failed: [] };
+      M.bossBattleLeftOpen = null;
       await M.continueBossQueue();
     } finally {
       M.antiThrottle.stop();
@@ -29771,6 +31541,8 @@
     if (M.queueRunning) return;
     M.queueRunning = true;
     let ownedAuthId = null;
+    // 실패로 끝난 큐(공략 실패·건너뜀·조기 중단·예외)는 끝날 때 한 번 화면을 정리한다(아래 finally).
+    let needsCleanup = false;
     try {
       let raw = localStorage.getItem(QUEUE_KEY);
       if (!raw) return;
@@ -29784,6 +31556,26 @@
         if (q.attempts === undefined) q.attempts = 0;
         if (q.entryFailStreak === undefined) q.entryFailStreak = 0;
         if (!M.isBossRunAuthorized(q.authId) || q.remaining.length === 0) break;
+
+        // ⚠ 2026-11-22 메인2 긴급: 앞 보스 전투가 중간에 멈춰 서버에 열린 채(in_progress) 남으면 서버가 다음 보스
+        // 시작을 400으로 막고(라시에 11:25 허무의 황제) 그 확인창이 남는다. 포기하지 않고 남은 보스를 건너뛴다.
+        if (M.bossBattleLeftOpen) {
+          const open = M.bossBattleLeftOpen;
+          const skipped = q.remaining.map((k) => (BOSS_REGISTRY[k] && BOSS_REGISTRY[k].label) || k);
+          if (M.uiLog) {
+            M.uiLog(`⏭ "${open.label}" 전투가 서버에 열린 채 남아(포기하지 않음) 남은 보스 ` +
+              `${skipped.join(', ')}은(는) 시작하지 않음 — 서버가 동시에 하나만 허용`);
+          }
+          const skipOutcome = M.bossQueueOutcome || (M.bossQueueOutcome = { cleared: [], failed: [] });
+          if (!Array.isArray(q.failedLabels)) q.failedLabels = [];
+          for (const label of skipped) {
+            skipOutcome.failed.push(label);
+            if (!q.failedLabels.includes(label)) q.failedLabels.push(label);
+          }
+          q.remaining = [];
+          localStorage.setItem(QUEUE_KEY, JSON.stringify(q));
+          break;
+        }
 
       const key = q.remaining[0];
       const entry = BOSS_REGISTRY[key];
@@ -29805,11 +31597,13 @@
           if (!safety.ok) {
             localStorage.removeItem(QUEUE_KEY);
             if (M.uiLog) M.uiLog(`🛑 "${entry.label}" 봉인 재도전 중단: ${safety.reason}`);
+            needsCleanup = true;
             return;
           }
           if (q2.sealRechallenges >= 20) {
             localStorage.removeItem(QUEUE_KEY);
             if (M.uiLog) M.uiLog(`🛑 "${entry.label}" 봉인 재도전 20회 소진 - 큐 중단`);
+            needsCleanup = true;
             return;
           }
           q2.sealRechallenges++;
@@ -29821,6 +31615,7 @@
           } catch (e) {
             localStorage.removeItem(QUEUE_KEY);
             if (M.uiLog) M.uiLog('🛑 봉인 자동 재도전 준비 실패: ' + e.message);
+            needsCleanup = true;
             return;
           }
         }
@@ -29830,6 +31625,7 @@
         if (q2.attempts >= 3) {
           localStorage.removeItem(QUEUE_KEY);
           if (M.uiLog) M.uiLog(`🛑 "${entry.label}" 첫 사이클 전환 3회 실패 - 큐 중단`);
+          needsCleanup = true;
           return;
         }
         try {
@@ -29840,6 +31636,7 @@
         } catch (e) {
           localStorage.removeItem(QUEUE_KEY);
           if (M.uiLog) M.uiLog('🛑 자동 재도전 준비 실패: ' + e.message);
+          needsCleanup = true;
           return;
         }
       }
@@ -29866,6 +31663,7 @@
           `⚠ "${entry.label}" 전투 진입을 확인하지 못했습니다.\n` +
           '중복 도전을 방지하기 위해 카드/도전 버튼을 다시 누르지 않고 큐를 중단합니다.'
         );
+        needsCleanup = true;
         return;
       }
 
@@ -29918,6 +31716,7 @@
       } else if (!M.stopRequested) {
         if (M.uiLog) M.uiLog('🎉 선택한 보스를 모두 처치했습니다!');
       }
+      if (failedLabels.length > 0) needsCleanup = true;
     } catch (error) {
       // 예상하지 못한 DOM/프리셋/클릭 오류가 큐를 남긴 채 빠져나가면,
       // 일일 대기 루프가 끝나지 않거나 폐기 탭 복구 때 같은 보스를 다시
@@ -29925,11 +31724,16 @@
       // 명시적 시작 전에는 자동 재개하지 않는다.
       if (ownedAuthId && M.clearBossRunState(ownedAuthId)) {
         if (M.uiLog) M.uiLog(`🛑 보스 큐 예외 중단: ${error.message}`);
+        if (!(error && error.isUserStop)) needsCleanup = true;
       } else if (M.uiLog) {
         M.uiLog('■ 이전 보스 큐의 늦은 오류는 새 실행 상태를 변경하지 않음');
       }
       throw error;
     } finally {
+      if (needsCleanup && !M.stopRequested) {
+        try { await M.leaveBattleScreenAfterAbort('보스 큐 실패 뒤'); } catch (_) { /* 정리는 진행을 막지 않는다 */ }
+      }
+      M.bossBattleLeftOpen = null;
       M.queueRunning = false;
     }
   };
