@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         lanis
 // @namespace    lanis
-// @version      1.16.192-stable
+// @version      1.16.193-stable
 // @description  성장 기능은 현재 게임 탭에서 사용자가 하나씩 직접 호출하고, 전투/일일 기능과 실행 권한을 분리한 통합 패널.
 // @match        https://lanis.me/*
 // @noframes
@@ -412,6 +412,33 @@
     if (Number.isInteger(quantity) && quantity >= 1) labels.push(`${quantity.toLocaleString('en-US')}개 사용`);
     const found = [...dialog.querySelectorAll('button')].filter((button) => labels.includes(String(button.textContent || '').trim()) && !button.disabled);
     return found.length === 1 ? found[0] : null;
+  };
+
+  // r67 (12/07 수면양말 11:58): 0시 패치로 아이템 상점 목록이 표(tr)에서 카드 목록(번들 Shop-wIIHMoaX getCardProps,
+  // 인벤토리와 같은 부품)으로 바뀌었다. 카드의 구매 버튼은 aria-label "<이름> 구매"·글자 "구매"다. 예전 표 행이 있으면 그것,
+  // 없으면 그 aria-label 버튼이 정확히 하나일 때 그 버튼 하나만 든 가장 작은 조상 가운데 이름이 정확히 그 아이템인 것을 행으로 준다.
+  Core.findShopItemRow = function (itemName) {
+    const oldRow = Core.gameElements('tr').find((tr) => Core.rowHasExactItemName(tr, itemName) &&
+      [...tr.querySelectorAll('button')].some((b) => b.textContent.trim() === '구매') && Core.isElementVisible(tr));
+    if (oldRow) return oldRow;
+    const isShopBuy = (b) => / 구매$/.test(Core.normalizeItemName(b.getAttribute('aria-label') || ''));
+    const buttons = Core.gameElements('button').filter((b) => Core.isElementVisible(b) && b.textContent.trim() === '구매' &&
+      Core.normalizeItemName(b.getAttribute('aria-label') || '') === Core.normalizeItemName(`${itemName} 구매`));
+    if (buttons.length !== 1) return null;
+    for (let node = buttons[0].parentElement; node; node = node.parentElement) {
+      if ([...node.querySelectorAll('button')].filter(isShopBuy).length !== 1) return null;
+      if (Core.rowHasExactItemName(node, itemName)) return node;
+    }
+    return null;
+  };
+  // r67: 새 상점 구매 확인창(게임 공용 확인창)은 이름을 "<이름>을 구매하시겠습니까?" 문장 안에만 적는다.
+  Core.dialogAsksToBuy = function (dialog, itemName) {
+    if (!dialog || typeof dialog.querySelectorAll !== 'function') return false;
+    const pattern = /^(.+?)\s*(?:을|를|을\(를\))\s*구매하시겠습니까\??$/;
+    return [...dialog.querySelectorAll('*')].some((el) => {
+      const match = pattern.exec(Core.normalizeItemName(el.textContent));
+      return !!match && Core.sameItemName(match[1], itemName);
+    });
   };
 
   Core.dialogAsksToUse = function (dialog, itemName) {
@@ -1490,7 +1517,9 @@
       return after !== null && after !== totalBefore ? true : null;
     }, 4000, 250);
     if (after !== null && after === totalBefore) {
-      throw new Error(`"${stoneName}" 확인을 누른 뒤에도 보유 수량이 그대로입니다(${totalBefore}) - 쓴 것을 확인하지 못해 멈춥니다.`);
+      const error = new Error(`"${stoneName}" 확인을 누른 뒤에도 보유 수량이 그대로입니다(${totalBefore}) - 쓴 것을 확인하지 못해 멈춥니다.`);
+      error.code = 'ELEMENT_STONE_NOT_APPLIED';   // r65: boss.js와 같은 코드
+      throw error;
     }
     Core.log(moduleId, `${stoneName} 1개 사용 완료(카드형 인벤토리)`);
     Core.logItemAction(moduleId, { stage: '속성 맞추기', item: stoneName, quantity, before: totalBefore, after });
@@ -1587,13 +1616,15 @@
     let used = 0;
     let uses = 0;
     const unusable = new Set();
+    const notApplied = new Map();   // r65: 확정했는데 게임이 열지 않은 상자 → 게임 알림 문구
+    const retriedBoxes = new Set();   // r69: 한 번 더 열어 본 상자
     for (; uses < maxUses; uses++) {
       if (shouldCancel()) throw new Error('사용자가 보상 상자 실행을 정지했습니다.');
       await Core.openCardInventoryConsumables(purpose, shouldCancel);
       const target = await Core.walkInventoryCardPages(() => {
         for (const card of Core.visibleInventoryCards()) {
           const name = Core.inventoryCardItemName(card);
-          if (!name || !Core.isRewardBoxName(name)) continue;
+          if (!name || !Core.isRewardBoxName(name) || notApplied.has(name)) continue;
           const use = Core.cardUseButtonOf(card, name);
           if (use.error) throw Core.cardUseStop(`보상 상자 "${name}" 카드의 사용 버튼을 하나로 확정하지 못했습니다`);
           if (!use.enabled) { unusable.add(name); continue; }
@@ -1627,6 +1658,7 @@
           ? `보상 상자 "${target.name}" 확인창 수량(${shown === null ? '?' : shown})이 ${quantity}개(보유 ${target.count}개·한 번 최대 10개)가 아닙니다`
           : `보상 상자 "${target.name}" 확인창의 "${quantity}개 사용"/"사용" 버튼을 하나로 확정하지 못했습니다`);
       }
+      const knownAlerts = new Set(Core.gameElements('[role="alert"]'));
       if (!(await Core.safeClick(confirmNow, { beforeMin: 600, beforeMax: 1100, afterMin: 900, afterMax: 1400, shouldCancel }))) {
         await Core.cancelOnlyOpenDialog();
         throw Core.cardUseStop(`보상 상자 "${target.name}" 확정 직전에 정지했거나 창·수량이 바뀌었습니다`);
@@ -1634,7 +1666,27 @@
       if (!(await Core.waitFor(() => (Core.findItemUseDialogFor(target.name) ? null : true), 6000, 200))) {
         throw new Error(`보상 상자 "${target.name}" 확인창이 닫히지 않았습니다 - 쓴 것을 확인하지 못해 멈춥니다.`);
       }
+      // r65: 게임이 확정 뒤 띄운 알림(성공·오류 문구)을 남긴다 — 수량이 그대로일 때 이유를 알기 위해.
+      const notice = Core.gameElements('[role="alert"]').filter((a) => !knownAlerts.has(a) && Core.isElementVisible(a))
+        .map((a) => a.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ').slice(0, 200);
       const after = await Core.cardCountAfterUse(target.itemId, purpose, shouldCancel, target.count);
+      if (after === target.count) {
+        // r65 (12/07 호비 09:52 소생의 보상·10:08 이면의 보상 4 → 4): 창·확정은 정상이었는데 게임이 열지 않았다.
+        // r69 (미니세션 12/07 "아이템 제거 중 오류로 안 열린 상자는 다시 열어 보게"): 처음 한 번은 3초쯤 기다렸다가 같은 상자를
+        // 다시 연다(같은 상자가 나중에 정상으로 열린 예: 호비 소생의 보상 09:52 실패 → 10:06 성공). 두 번째도 그대로면 건너뛴다.
+        if (!retriedBoxes.has(target.name)) {
+          retriedBoxes.add(target.name);
+          Core.log(moduleId, `⚠ 보상 상자 "${target.name}" ${quantity}개 확정했지만 수량 그대로(${target.count}) · 게임 알림: ${notice || '없음'} → 잠시 뒤 한 번 더 열어 봄`);
+          Core.logItemAction(moduleId, { stage: '보상 상자', item: target.name, quantity, before: target.count, after, extra: `적용 안 됨(다시 시도) · 알림: ${notice || '없음'}` });
+          await Core.humanDelay(2500, 3500);
+          continue;
+        }
+        // 같은 상자를 세 번째로 누르지 않고 다른 상자를 계속 연다. 끝에 경고(ITEM_USE_NOT_APPLIED, 사건 아님)로 알린다.
+        notApplied.set(target.name, notice || '게임 알림 없음');
+        Core.log(moduleId, `⚠ 보상 상자 "${target.name}" ${quantity}개 확정했지만 수량 그대로(${target.count}) · 게임 알림: ${notice || '없음'} → 이 상자는 건너뜀`);
+        Core.logItemAction(moduleId, { stage: '보상 상자', item: target.name, quantity, before: target.count, after, extra: `적용 안 됨 · 알림: ${notice || '없음'}` });
+        continue;
+      }
       if (after !== target.count - quantity) {
         const error = new Error(`보상 상자 "${target.name}" 사용 뒤 수량이 ${quantity}개 줄지 않았습니다(${target.count} → ${after === null ? '?' : after}) - 멈춥니다.`);
         error.inventoryLayoutStop = false;
@@ -1647,6 +1699,13 @@
     if (uses >= maxUses) Core.log(moduleId, `⚠ 보상 상자 ${maxUses}번 사용 상한에 닿아 여기서 멈춥니다(남은 상자는 다음 실행에).`);
     if (unusable.size) Core.log(moduleId, `⚠ 사용할 수 없는 보상 상자(사용 버튼 비활성) ${unusable.size}종 건너뜀: ${[...unusable].join(', ')}`);
     Core.log(moduleId, used > 0 ? `보상 상자 사용 완료: 총 ${used}개(카드형)` : '사용할 보상 상자가 없습니다.');
+    if (notApplied.size) {
+      const error = new Error(`게임이 열지 않은 보상 상자 ${notApplied.size}종(수량 그대로, 건너뜀): ` +
+        [...notApplied].map(([name, notice]) => `${name}(알림: ${notice})`).join(', '));
+      error.code = 'ITEM_USE_NOT_APPLIED';
+      error.inventoryLayoutStop = false;
+      throw error;
+    }
     return used;
   };
 
@@ -1961,6 +2020,17 @@
         ) || null;
       const row = await Core.waitFor(findRow, 8000, 250);
       if (!row) throw new Error(`상점 "기타" 탭에서 "${itemName}"을 찾지 못했습니다.`);
+      // 2026-12-05 r60 (돈땃쥐미 07:58): 은행 7,695,601G < 초대형 할인가 8,500,000G에서 행의 "구매"가 하나로
+      // 확정되지 않아(꺼진 버튼으로 추정) 사건이 됐다. 행의 "구매"가 모두 꺼져 있으면 게임이 살 수 없다고 한 것이라
+      // 누르지 않고 이 등급을 끝낸다(호출부가 아래 등급으로). 켜져 있으면 예전처럼 확인창의 보유 골드·비용으로 판단한다.
+      const rowButtons = [...row.querySelectorAll('button')].filter((b) => b.textContent.trim() === '구매');
+      if (rowButtons.length > 0 && rowButtons.every((b) => b.disabled || b.getAttribute('aria-disabled') === 'true')) {
+        const price = Core.shopRowPrice(row);
+        const bankGold = Core.readShopBankGold();
+        Core.log(moduleId, `"${itemName}" 구매 불가(구매 버튼 꺼짐 · 은행 골드 ${bankGold ?? '읽기 실패'} / 가격 ` +
+          `${price ?? '읽기 실패'}) - 누르지 않음, ${bought}개 구매 후 중단`);
+        break;
+      }
       const buyBtn = Core.findOnlyButtonIn(row, '구매');
       if (!buyBtn) throw new Error(`"${itemName}" 행의 "구매" 버튼을 하나로 확정하지 못했습니다(누르지 않음).`);
       if (!(await Core.safeClick(() => buyBtn, { beforeMin: 500, beforeMax: 900 }))) {
@@ -2009,9 +2079,23 @@
       bought = await Core.buyPotionTier('최상급', potionType, 3, moduleId);
     }
     if (bought === 0) {
-      throw new Error(`초대형/최상급 ${potionType}포션을 모두 하나도 구매하지 못했습니다(골드 부족으로 추정).`);
+      const error = new Error(`초대형/최상급 ${potionType}포션을 모두 하나도 구매하지 못했습니다(골드 부족으로 추정).`);
+      error.code = 'POTION_GOLD_SHORT';
+      throw error;
     }
     return bought;
+  };
+
+  // 상점 행의 가격: 행에 적힌 "N G" 가운데 가장 작은 값(정가·할인가가 함께 적히면 할인가). 못 읽으면 null.
+  Core.shopRowPrice = function (row) {
+    const values = [...String(row?.textContent || '').matchAll(/([\d][\d,]*)\s*G/g)]
+      .map((m) => Number(m[1].replace(/,/g, ''))).filter(Number.isFinite);
+    return values.length ? Math.min(...values) : null;
+  };
+  // 상점 머리의 "보유 은행 골드 7,695,601 Gold"(구매는 은행에서 빠진다). 못 읽으면 null.
+  Core.readShopBankGold = function () {
+    const m = String(document.body?.textContent || '').match(/보유\s*은행\s*골드\s*([\d,]+)\s*Gold/);
+    return m ? Number(m[1].replace(/,/g, '')) : null;
   };
 
   // ⚠ 사용자 요청(2026-08): 포션 부족으로 정지하기 전에, 마을 어디서든 무료로
@@ -2072,15 +2156,13 @@
 
     // 2026-11-18(r9): 행은 이름이 정확히 그 돌인 행만, 확정은 "아이템 구매 확인" 창 안에 그 돌 이름이 적힌 창의
     // "구매" 하나만 누른다. 예전 대안 findButtonInDialog(stoneName, '구매')는 창이 아니라 상점 행 자체에도 맞았다.
-    const findRow = () =>
-      Core.gameElements('tr').find(
-        (tr) =>
-          Core.rowHasExactItemName(tr, stoneName) &&
-          [...tr.querySelectorAll('button')].some((b) => b.textContent.trim() === '구매') &&
-          Core.isElementVisible(tr)
-      ) || null;
-    const row = await Core.waitFor(findRow, 8000, 250);
-    if (!row) throw new Error(`상점 "기타" 탭에서 "${stoneName}"을 찾지 못했습니다.`);
+    const row = await Core.waitFor(() => Core.findShopItemRow(stoneName), 8000, 250);
+    if (!row) {
+      // r67 (미니세션 12/07 "없으면 사건 없이 경고로 넘기게"): 아무것도 사지 않았다 — 일일 단계가 경고로 넘긴다.
+      const error = new Error(`상점 "기타" 탭에서 "${stoneName}"을 찾지 못했습니다(사지 않음).`);
+      error.code = 'ELEMENT_STONE_NOT_IN_SHOP';
+      throw error;
+    }
     const buyBtn = Core.findOnlyButtonIn(row, '구매');
     if (!buyBtn) throw new Error(`"${stoneName}" 행의 "구매" 버튼을 하나로 확정하지 못했습니다(구매하지 않음).`);
     if (!(await Core.safeClick(() => buyBtn, { beforeMin: 500, beforeMax: 900 }))) {
@@ -2089,7 +2171,7 @@
 
     let buyDialog = null;
     const confirmBtn = await Core.waitFor(() => {
-      buyDialog = Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, stoneName));
+      buyDialog = Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, stoneName) || Core.dialogAsksToBuy(d, stoneName));
       return buyDialog ? Core.findOnlyButtonIn(buyDialog, '구매') : null;
     }, 6000, 250);
     if (!confirmBtn) {
@@ -2110,7 +2192,7 @@
     if (!(await Core.safeClick(() => confirmBtn, { beforeMin: 600, beforeMax: 1100, afterMin: 1000, afterMax: 1600 }))) {
       throw new Error(`"${stoneName}" 구매를 확정하지 못했습니다.`);
     }
-    if (!(await Core.waitFor(() => (Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, stoneName)) ? null : true), 6000, 200))) {
+    if (!(await Core.waitFor(() => (Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, stoneName) || Core.dialogAsksToBuy(d, stoneName)) ? null : true), 6000, 200))) {
       throw new Error(`"${stoneName}" 구매 확인창이 닫히지 않았습니다 - 산 것을 확인하지 못해 멈춥니다.`);
     }
     Core.log(moduleId, `${stoneName} 상점에서 구매 완료 (${Core.ELEMENT_TO_TOWN[targetElement]})`);
@@ -4931,13 +5013,287 @@
     };
   };
 
+  // ---------------- 2026-12-08 r73: 겨울 이벤트 "눈꽃코인 전부 사용" ----------------
+  // 사용자 12/08 00:1x "데일리 돌때. 눈꽃코인좀 다 쓰게 추가해" / "예전 단풍코인 썼을때 로직 어케 했는지 찾아보고".
+  // 단풍 때와 같은 순서: ① 인벤토리(카드형)의 "눈꽃 코인"을 "사용"해 이벤트 코인으로 바꾼다 ② 겨울 이벤트 상점에서 산다.
+  // 게임 번들(12/07 23:54 빌드): 경로 /event/winter(오른쪽 메뉴 "겨울 이벤트"), 머리 "2026.11.16 ~ 2027.02.07" + 칩
+  // "진행 중"|"상점 운영 중"|"종료", 탭 상점/빙어 축제/산타 대전/얼음 광산. 상점은 가을과 같은 공용 부품(AutumnImage):
+  // 보유 줄 "보유 눈꽃 코인 (사용 가능) N 토큰", 카드 = 이름 / "x수량" / "단가 눈꽃 코인" / (한도 품목) "구매 i/max" / 버튼
+  // "구매"|"완료", 구매창 "아이템 구매"·"<이름>을/를 구매합니다."·구매 수량(number, max = min(99, 살 수 있는 수))·
+  // "총 비용 (N개) -M 토큰"·취소/구매. 인벤토리 사용창은 공용 "아이템 사용 확인"(눈꽃 코인은 한 번에 min(50, 보유)).
+  // 이름·버튼·창이 정확히 맞을 때만 누르고, 산 뒤 코인이 정확히 단가×수량만큼 줄었는지 본다. 코인 0·이벤트 종료면 조용히 건너뛴다.
+  const WINTER_COIN = '눈꽃 코인';
+  const WINTER_COIN_PER_USE = 50;
+  const WINTER_SHOP_MAX_PER_BUY = 99;
+  // 사는 순서(사용자 선택). limit: 이 실행에서 사는 최대 개수(null = 게임 한도·코인이 허락하는 만큼).
+  const WINTER_SHOP_PLAN = Object.freeze([
+    Object.freeze({ name: '숙련 교본 상자', cost: 30, itemQuantity: 1, limit: null }),
+  ]);
+  Modules.preseason.WINTER_SHOP_PLAN = WINTER_SHOP_PLAN;
+
+  Modules.preseason.readWinterEventStatus = function () {
+    if (location.pathname.replace(/\/$/, '') !== '/event/winter') return null;
+    const match = Core.bodyText().match(/(\d{4}\.\d{2}\.\d{2})\s*~\s*(\d{4}\.\d{2}\.\d{2})\s*(진행 중|상점 운영 중|종료)/);
+    if (!match) return null;
+    return { start: match[1], end: match[2], state: match[3] === '진행 중' ? 'ACTIVE' : match[3] === '상점 운영 중' ? 'SHOP_ONLY' : 'ENDED' };
+  };
+
+  Modules.preseason.goToWinterEvent = async function (shouldCancel = Core.defaultShouldCancel) {
+    if (location.pathname.replace(/\/$/, '') !== '/event/winter') {
+      const headerButtons = Core.gameElements('header button').filter((button) => Core.isElementVisible(button));
+      const menuButton = headerButtons[headerButtons.length - 1];
+      if (!menuButton) throw new Error('상단 오른쪽 메뉴 아이콘을 찾지 못했습니다(겨울 이벤트).');
+      if (!(await Core.safeClick(() => menuButton, { shouldCancel }))) throw new Error('상단 오른쪽 메뉴 아이콘 클릭에 실패했습니다(겨울 이벤트).');
+      const findMenu = () => Core.gameElements('[role="menuitem"]').find((item) => Core.isElementVisible(item) && item.textContent.trim() === '겨울 이벤트') || null;
+      const menu = await Core.waitFor(findMenu, 5000, 150, shouldCancel);
+      if (!menu) {
+        // 메뉴에 겨울 이벤트가 없으면(게임이 기간 밖에서 숨김) 할 일이 없다. 열린 메뉴는 Escape로 닫는다.
+        (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        return { state: 'NO_MENU' };
+      }
+      if (!(await Core.safeClick(findMenu, { shouldCancel }))) throw new Error('오른쪽 메뉴의 "겨울 이벤트" 클릭에 실패했습니다.');
+    }
+    const status = await Core.waitFor(() => this.readWinterEventStatus(), 12000, 250, shouldCancel);
+    if (!status) throw new Error('겨울 이벤트 화면의 기간·상태 칩을 읽지 못했습니다(사지 않음).');
+    return status;
+  };
+
+  Modules.preseason.readWinterShopCoins = function () {
+    const match = Core.bodyText().match(/보유\s*눈꽃 코인\s*\(사용 가능\)\s*([\d,]+)\s*토큰/);
+    return match ? Number(match[1].replace(/,/g, '')) : null;
+  };
+
+  // 이름이 정확히 itemName인 상점 카드 하나(버튼 하나, 단가 "N 눈꽃 코인"). 둘 이상이거나 없으면 null.
+  Modules.preseason.findWinterShopCard = function (itemName) {
+    const norm = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+    const leaves = Core.gameElements('*').filter((el) => el.children.length === 0 && norm(el.textContent) === itemName && Core.isElementVisible(el));
+    const cards = [];
+    for (const leaf of leaves) {
+      let node = leaf.parentElement;
+      for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
+        const buttons = [...node.querySelectorAll('button')];
+        if (buttons.length !== 1 || !norm(node.textContent).includes(WINTER_COIN)) continue;
+        const leafTexts = [...node.querySelectorAll('*')].filter((el) => el.children.length === 0).map((el) => norm(el.textContent));
+        const cost = leafTexts.find((t) => new RegExp(`^[\\d,]+\\s*${WINTER_COIN}$`).test(t));
+        const qty = leafTexts.find((t) => /^x\d+$/.test(t));
+        const bought = norm(node.textContent).match(/구매\s*(\d+)\s*\/\s*(\d+)/);
+        cards.push({
+          card: node,
+          button: buttons[0],
+          buttonText: norm(buttons[0].textContent),
+          cost: cost ? Number(cost.replace(/[^\d]/g, '')) : null,
+          quantity: qty ? Number(qty.slice(1)) : null,
+          purchased: bought ? Number(bought[1]) : null,
+          maxPurchase: bought ? Number(bought[2]) : null,
+        });
+        break;
+      }
+    }
+    return cards.length === 1 ? cards[0] : null;
+  };
+
+  Modules.preseason.openWinterShop = async function (shouldCancel = Core.defaultShouldCancel) {
+    const findTab = () => Core.gameElements('[role="tab"]').find((tab) => Core.isElementVisible(tab) && tab.textContent.trim() === '상점') || null;
+    const tab = await Core.waitFor(findTab, 7000, 200, shouldCancel);
+    if (!tab) throw new Error('겨울 이벤트의 "상점" 탭을 찾지 못했습니다(사지 않음).');
+    if (tab.getAttribute('aria-selected') !== 'true' &&
+        !(await Core.safeClick(findTab, { beforeMin: 400, beforeMax: 700, afterMin: 300, afterMax: 500, shouldCancel }))) {
+      throw new Error('겨울 이벤트 "상점" 탭 클릭에 실패했습니다(사지 않음).');
+    }
+    const coins = await Core.waitFor(() => this.readWinterShopCoins(), 10000, 250, shouldCancel);
+    if (coins === null) throw new Error('겨울 상점의 보유 눈꽃 코인 줄을 읽지 못했습니다(사지 않음).');
+    return coins;
+  };
+
+  // ① 인벤토리(카드형)의 "눈꽃 코인"을 전부 사용(한 번에 min(50, 보유)). 없으면 0.
+  Modules.preseason.convertWinterCoinItems = async function (shouldCancel = Core.defaultShouldCancel) {
+    const purpose = WINTER_COIN;
+    if (!(await Core.isCardInventory(shouldCancel))) throw Core.cardUseStop(`인벤토리가 카드형 화면이 아니라 "${purpose}"을 쓰지 않습니다`);
+    let converted = 0;
+    for (let round = 0; round < 40; round++) {
+      if (shouldCancel()) return { stopped: true, converted };
+      await Core.openCardInventoryConsumables(purpose, shouldCancel);
+      const target = await Core.walkInventoryCardPages(() => {
+        const cards = Core.visibleInventoryCards().filter((card) => Core.inventoryCardItemName(card) === purpose);
+        if (cards.length > 1) throw Core.cardUseStop(`"${purpose}" 카드가 한 쪽에 ${cards.length}개라 하나로 정하지 못했습니다`);
+        if (!cards.length) return null;
+        const use = Core.cardUseButtonOf(cards[0], purpose);
+        if (use.error) throw Core.cardUseStop(`"${purpose}" 카드의 사용 버튼을 하나로 확정하지 못했습니다`);
+        if (!use.enabled) throw Core.cardUseStop(`"${purpose}" 카드의 사용 버튼이 비활성입니다`);
+        const count = Core.inventoryCardCount(cards[0]);
+        const itemId = cards[0].getAttribute('data-item-id');
+        if (count === null || count < 1 || !itemId) throw Core.cardUseStop(`"${purpose}" 카드의 보유 수량을 읽지 못했습니다`);
+        return { button: use.button, count, itemId };
+      }, purpose, shouldCancel);
+      if (!target) return { converted };
+      if (!(await Core.safeClick(target.button, { beforeMin: 600, beforeMax: 1000, shouldCancel }))) {
+        throw Core.cardUseStop(`"${purpose}" 사용 버튼이 누르기 직전에 사라졌습니다`);
+      }
+      const dialog = await Core.waitFor(() => Core.findItemUseDialogFor(purpose), 6000, 200, shouldCancel);
+      if (!dialog) {
+        await Core.cancelOnlyOpenDialog();
+        throw Core.cardUseStop(`"${purpose}"을 묻는 "아이템 사용 확인" 창을 찾지 못했습니다`);
+      }
+      const quantity = Math.min(WINTER_COIN_PER_USE, target.count);
+      const confirmNow = () => {
+        const d = Core.findItemUseDialogFor(purpose);
+        return d && Core.dialogQuantity(d) === quantity ? Core.findUseConfirmButton(d, quantity) : null;
+      };
+      if (!confirmNow()) {
+        const shown = Core.dialogQuantity(dialog);
+        const cancel = Core.findOnlyButtonIn(dialog, '취소');
+        if (cancel) await Core.safeClick(cancel, { beforeMin: 300, beforeMax: 600 });
+        throw Core.cardUseStop(`"${purpose}" 확인창 수량(${shown === null ? '?' : shown})이 ${quantity}개(보유 ${target.count}개·한 번 최대 ${WINTER_COIN_PER_USE}개)가 아니거나 확정 버튼이 하나가 아닙니다`);
+      }
+      if (!(await Core.safeClick(confirmNow, { beforeMin: 600, beforeMax: 1100, afterMin: 900, afterMax: 1400, shouldCancel }))) {
+        await Core.cancelOnlyOpenDialog();
+        throw Core.cardUseStop(`"${purpose}" 확정 직전에 정지했거나 창·수량이 바뀌었습니다`);
+      }
+      if (!(await Core.waitFor(() => (Core.findItemUseDialogFor(purpose) ? null : true), 6000, 200))) {
+        throw new Error(`"${purpose}" 확인창이 닫히지 않았습니다 - 쓴 것을 확인하지 못해 멈춥니다.`);
+      }
+      const after = await Core.cardCountAfterUse(target.itemId, purpose, shouldCancel, target.count);
+      if (after !== target.count - quantity) {
+        const error = new Error(`"${purpose}" 사용 뒤 수량이 ${quantity}개 줄지 않았습니다(${target.count} → ${after === null ? '?' : after}) - 멈춥니다.`);
+        error.inventoryLayoutStop = false;
+        throw error;
+      }
+      converted += quantity;
+      Core.logItemAction('preseason', { stage: '눈꽃코인 전부 사용', item: purpose, quantity, before: target.count, after, extra: '이벤트 코인으로 전환' });
+    }
+    throw new Error(`"${WINTER_COIN}" 전환을 40번 해도 끝나지 않아 멈춥니다(전환 ${converted}개).`);
+  };
+
+  // ② 상점에서 계획 순서대로 산다. 한 번 살 때마다 코인이 정확히 단가×수량만큼 줄었는지 본다.
+  Modules.preseason.buyWinterShopItems = async function (shouldCancel = Core.defaultShouldCancel, shopPlan = WINTER_SHOP_PLAN) {
+    const mod = this;
+    let coins = mod.readWinterShopCoins();
+    if (!Number.isSafeInteger(coins) || coins < 0) throw new Error('보유 눈꽃 코인을 읽지 못했습니다 - 사지 않음.');
+    const coinsBefore = coins;
+    const lines = [];
+    for (const plan of shopPlan) {
+      if (coins < plan.cost) continue;
+      const first = mod.findWinterShopCard(plan.name);
+      if (!first) throw new Error(`겨울 상점에서 "${plan.name}" 카드를 하나로 찾지 못했습니다 - 사지 않음.`);
+      if (first.cost !== plan.cost || first.quantity !== plan.itemQuantity) {
+        throw new Error(`"${plan.name}" 카드가 예상과 다릅니다(단가 ${first.cost ?? '?'}, 수량 x${first.quantity ?? '?'}; 예상 ${plan.cost}, x${plan.itemQuantity}) - 사지 않음.`);
+      }
+      if (first.buttonText === '완료') continue;
+      const gameLeft = first.maxPurchase ? Math.max(0, first.maxPurchase - first.purchased) : Infinity;
+      let total = Math.min(Math.floor(coins / plan.cost), gameLeft, plan.limit ?? Infinity);
+      let bought = 0;
+      while (bought < total) {
+        if (shouldCancel()) return { stopped: true };
+        const quantity = Math.min(WINTER_SHOP_MAX_PER_BUY, total - bought);
+        const enabledCard = () => { const found = mod.findWinterShopCard(plan.name); return found && !found.button.disabled && found.buttonText === '구매' ? found : null; };
+        const card = await Core.waitFor(enabledCard, 20000, 250, shouldCancel);
+        if (!card) {
+          if (shouldCancel()) return { stopped: true };
+          throw new Error(`"${plan.name}" "구매" 버튼이 없거나 비활성입니다(${bought}/${total}개 산 뒤, 20초 기다림).`);
+        }
+        if (!(await Core.safeClick(() => enabledCard()?.button || null, { beforeMin: 450, beforeMax: 800, shouldCancel }))) {
+          throw new Error(`"${plan.name}" "구매" 버튼을 누르지 못했습니다.`);
+        }
+        const dialog = await Core.waitFor(() => Core.gameElements('[role="dialog"]').find((el) => Core.isElementVisible(el) &&
+          el.textContent.includes('아이템 구매') && el.querySelector('strong') && el.querySelector('strong').textContent.trim() === plan.name &&
+          el.textContent.includes('구매합니다')) || null, 6000, 200, shouldCancel);
+        if (!dialog) throw new Error(`"${plan.name}" "아이템 구매" 창이 뜨지 않았습니다.`);
+        const cancel = async () => {
+          const button = [...dialog.querySelectorAll('button')].find((b) => b.textContent.trim() === '취소');
+          if (button) await Core.safeClick(() => (button.isConnected ? button : null), { beforeMin: 200, beforeMax: 400, shouldCancel });
+        };
+        const inputs = [...dialog.querySelectorAll('input')];
+        if (inputs.length !== 1 || inputs[0].type !== 'number') { await cancel(); throw new Error('구매 수량 입력칸이 하나가 아닙니다 - 사지 않음.'); }
+        const input = inputs[0];
+        if (Number(input.max) < quantity) { await cancel(); throw new Error(`구매 수량 최대(${input.max})가 살 개수(${quantity})보다 작습니다 - 사지 않음.`); }
+        if (Number(input.value) !== quantity) {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+          if (!setter) { await cancel(); throw new Error('구매 수량 입력 setter를 찾지 못했습니다.'); }
+          setter.call(input, String(quantity));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const cost = quantity * plan.cost;
+        const summaryRight = () => {
+          const text = dialog.textContent.replace(/\s+/g, ' ');
+          return Number(input.value) === quantity && text.includes(`총 비용 (${quantity}개)`) && text.includes(`-${cost.toLocaleString()} 토큰`);
+        };
+        if (!(await Core.waitFor(() => (summaryRight() ? true : null), 3000, 150, shouldCancel))) {
+          await cancel();
+          throw new Error(`구매창 합계가 ${quantity}개·${cost.toLocaleString()} 토큰으로 바뀌지 않았습니다 - 사지 않음.`);
+        }
+        const confirm = () => {
+          const button = [...dialog.querySelectorAll('button')].find((b) => b.textContent.trim() === '구매');
+          return button && dialog.isConnected && !button.disabled && summaryRight() ? button : null;
+        };
+        if (!(await Core.safeClick(confirm, { beforeMin: 500, beforeMax: 900, shouldCancel }))) {
+          await cancel();
+          throw new Error('구매창 "구매"를 누르지 못했습니다(합계 변경 또는 버튼 비활성).');
+        }
+        const expected = coins - cost;
+        const settled = await Core.waitFor(() => {
+          if (dialog.isConnected && Core.isElementVisible(dialog)) return null;
+          const now = mod.readWinterShopCoins();
+          return now === expected ? { now } : (now !== null && now !== coins ? { now, wrong: true } : null);
+        }, 15000, 250, shouldCancel);
+        if (!settled) throw new Error(`구매 뒤 눈꽃 코인이 ${coins.toLocaleString()} → ${expected.toLocaleString()}으로 줄지 않았습니다(다시 누르지 않음).`);
+        if (settled.wrong) throw new Error(`구매 뒤 눈꽃 코인이 ${settled.now.toLocaleString()}입니다(기대 ${expected.toLocaleString()}) - 멈춤.`);
+        Core.logItemAction('preseason', { stage: '눈꽃코인 전부 사용', action: '구매', item: plan.name, quantity, before: coins, after: settled.now, holding: '눈꽃 코인' });
+        coins = settled.now;
+        bought += quantity;
+      }
+      if (bought) lines.push(`${plan.name} ${bought}개`);
+    }
+    return { coinsBefore, coinsAfter: coins, lines };
+  };
+
+  // 데일리 '프리시즌' 단계 안의 "눈꽃코인 전부 사용". 코인 0·이벤트 종료면 조용히 건너뛴다.
+  Modules.preseason.useAllWinterCoins = async function (shouldCancel = Core.defaultShouldCancel) {
+    const mod = this;
+    const status = await mod.goToWinterEvent(shouldCancel);
+    if (shouldCancel()) return { stopped: true };
+    if (status.state === 'NO_MENU' || status.state === 'ENDED') {
+      return { ok: true, skipped: true, message: '겨울 이벤트 상점이 열려 있지 않음 - 건너뜀' };
+    }
+    const conversion = await mod.convertWinterCoinItems(shouldCancel);
+    if (conversion.stopped || shouldCancel()) return { stopped: true };
+    await mod.goToWinterEvent(shouldCancel);
+    const coins = await mod.openWinterShop(shouldCancel);
+    const cheapest = Math.min(...WINTER_SHOP_PLAN.map((p) => p.cost));
+    if (coins < cheapest) {
+      return { ok: true, skipped: !conversion.converted, message: `${conversion.converted ? `눈꽃 코인 ${conversion.converted}개 전환, ` : ''}보유 눈꽃 코인 ${coins}개 - 살 것 없음` };
+    }
+    const shop = await mod.buyWinterShopItems(shouldCancel);
+    if (shop.stopped) return { stopped: true };
+    const bought = shop.lines.length ? shop.lines.join(', ') : '산 것 없음';
+    return {
+      ok: true,
+      message: `${conversion.converted ? `눈꽃 코인 ${conversion.converted}개 전환, ` : ''}${bought}(눈꽃 코인 ${shop.coinsBefore.toLocaleString()} → ${shop.coinsAfter.toLocaleString()})`,
+    };
+  };
+
   Modules.preseason.mainLoop = async function () {
     const mod = this;
     mod.cycleCount = 0;
     const shouldCancel = Core.defaultShouldCancel;
     const closedReason = mod.autumnClosedReason();
     if (closedReason) {
-      Core.notifyCompleted('preseason', closedReason);
+      // r73: 가을이 닫힌 뒤에는 이 단계에서 겨울 이벤트 "눈꽃코인 전부 사용"만 한다.
+      let winter = null;
+      try {
+        winter = await mod.useAllWinterCoins(shouldCancel);
+      } catch (error) {
+        if (shouldCancel() || error?.isUserStop) return;
+        const message = `눈꽃코인 전부 사용 실패: ${String(error?.message || error)}`;
+        Core.moduleResults.preseason = { ok: false, code: 'WINTER_COIN_USE_FAILED', message, at: Date.now() };
+        Core.log('preseason', `⚠ ${message}`);
+        Core.showBanner('preseason', message, false);
+        Core.stopModule('preseason');
+        return;
+      }
+      if (winter?.stopped || shouldCancel()) return;
+      if (!winter.skipped) Core.log('preseason', `눈꽃코인 전부 사용: ${winter.message}`);
+      Core.notifyCompleted('preseason', winter.skipped ? closedReason : `${closedReason} / 눈꽃코인 전부 사용: ${winter.message}`);
       return;
     }
     const stages = [];
@@ -6201,6 +6557,25 @@
     return result;
   };
 
+  Modules.daily.ELEMENT_STONE_ISSUE_TEXT = /확인을 누른 뒤에도 보유 수량이 그대로입니다|상점 "기타" 탭에서 "[^"]+의 돌"을 찾지 못했습니다/;
+  Modules.daily.isElementStoneCharacterIssue = function (error) {
+    if (error?.code === 'ELEMENT_STONE_NOT_APPLIED' || error?.code === 'ELEMENT_STONE_NOT_IN_SHOP') return true;
+    // r69 (12/07 달빛뱁새 13:48 보스 "불의 돌 … 그대로(80) · 게임 알림: 서버 오류"): 코드가 빠진 채 와서 사건이 됐다.
+    // 문구로도 알아보고 코드를 붙인다.
+    const text = String(error?.message || '');
+    if (!Modules.daily.ELEMENT_STONE_ISSUE_TEXT.test(text)) return false;
+    if (error && typeof error === 'object' && !error.code) {
+      try { error.code = /그대로입니다/.test(text) ? 'ELEMENT_STONE_NOT_APPLIED' : 'ELEMENT_STONE_NOT_IN_SHOP'; } catch (_) { /* 읽기 전용이면 그대로 */ }
+    }
+    return true;
+  };
+  // r69 (미니세션 12/07 사용자 "새로 깨진 단계는 사건 없이 경고로"): 게임 쪽 사정(돌·상자·조합이 게임에서 적용 안 됨,
+  // 복구 직후 숙제 화면 판독 실패)은 일간 숙제 단계에서 실패가 아니라 경고로 센다.
+  Modules.daily.GAME_SIDE_ISSUE_TEXT = /ELEMENT_STONE_NOT_APPLIED|ELEMENT_STONE_NOT_IN_SHOP|ITEM_USE_NOT_APPLIED|CRAFT_QUEST_GAME_REJECTED|QUEST_REQUIREMENT_PROGRESS_INVALID|DAILY_QUEST_PROGRESS_INVALID|확인을 누른 뒤에도 보유 수량이 그대로입니다|상점 "기타" 탭에서 "[^"]+의 돌"을 찾지 못했습니다|게임이 열지 않은 보상 상자/;
+  Modules.daily.isGameSideIssueText = function (text) {
+    return Modules.daily.GAME_SIDE_ISSUE_TEXT.test(String(text || ''));
+  };
+
   Modules.daily.isFatalAutoHuntOilRecoveryFailure = function (step, error) {
     return step === 'autohunt' && error?.code === 'AUTO_HUNT_OIL_RECOVERY_FAILED';
   };
@@ -6314,6 +6689,17 @@
 
   // 일간/주간 퀘스트는 새 숙제 엔진이 아니라 Daily의 최종 숙제 점검/복구 계층이다.
   // 반드시 퀘스트 진행도를 먼저 읽고, 이미 완료된 항목은 원래 모듈을 재실행하지 않는다.
+  // r69: 숙제 탭을 다른 탭으로 바꿨다가 되돌려 행을 다시 그리게 한다(복구 직후 덜 그려진 화면 대응).
+  Modules.daily.redrawQuestTab = async function (tabLabel, shouldCancel = () => false) {
+    const other = tabLabel === '일간' ? '주간' : '일간';
+    const find = (text) => Core.gameElements('[role="tab"]').find((tab) => Core.isElementVisible(tab) && tab.textContent.trim() === text) || null;
+    if (typeof Core.humanDelay === 'function') await Core.humanDelay(1200, 1800);
+    if (shouldCancel()) return false;
+    if (find(other)) await Core.safeClick(() => find(other), { beforeMin: 250, beforeMax: 450, afterMin: 500, afterMax: 800, shouldCancel });
+    if (find(tabLabel)) await Core.safeClick(() => find(tabLabel), { beforeMin: 250, beforeMax: 450, afterMin: 700, afterMax: 1000, shouldCancel });
+    return !!(await Core.waitFor(() => (find(tabLabel)?.getAttribute('aria-selected') === 'true' ? true : null), 6000, 200, shouldCancel));
+  };
+
   Modules.daily.readQuestRequirement = async function (
     tabLabel,
     label,
@@ -6349,7 +6735,15 @@
     await this.waitForQuestRows([label], shouldCancel);
     if (shouldCancel()) return { ok: true, stopped: true, verified: false, outcome: 'STOPPED', code: 'STOPPED', tabLabel, label };
 
-    const reading = this.readQuestProgressRow(label);
+    let reading = this.readQuestProgressRow(label);
+    // r69 (12/07 수면양말 12:04·달빛뱁새 13:54): 개인 보스 도전 복구 직후 숙제 화면을 읽으면 행이 덜 그려져 실패했다.
+    // 다른 탭을 눌렀다가 돌아와 다시 그리게 하고 최대 3번 다시 읽는다.
+    for (let retry = 1; retry <= 3 && (reading.count !== 1 || !reading.valid) && !shouldCancel(); retry++) {
+      Core.log('daily', `숙제 "${label}" 진행도를 읽지 못함(${reading.count !== 1 ? `행 ${reading.count}개` : reading.reason}) → 탭을 다시 골라 다시 읽기 ${retry}/3`);
+      await this.redrawQuestTab?.(tabLabel, shouldCancel);
+      await this.waitForQuestRows([label], shouldCancel);
+      reading = this.readQuestProgressRow(label);
+    }
     if (reading.count !== 1 || !reading.valid) {
       return {
         ok: false, verified: false, outcome: 'VERIFY_FAILED', code: 'QUEST_REQUIREMENT_PROGRESS_INVALID',
@@ -6427,6 +6821,7 @@
       return {
         ok: true, verified: false, outcome: 'DEFERRED', code: recovery.code || 'QUEST_REQUIREMENT_RECOVERY_DEFERRED',
         message: recovery.message, retryAfterMs: recovery.retryAfterMs,
+        ...(recovery.excused === true ? { excused: true } : {}),   // r65: 캐릭터 사정(수리할 장비 없음 등)
         tabLabel, label, before, after, recovery, recoveryCalled: true,
       };
     }
@@ -7271,12 +7666,23 @@
           const detail = result && typeof result === 'object'
             ? `${result.code || result.outcome || '완료'}${result.message ? `: ${result.message}` : ''}`
             : String(result);
-          subTaskReports.push({ name, ok: !failed, warning, detail });
+          if (failed && this.isGameSideIssueText(`${detail} ${result?.message || ''} ${result?.recovery?.code || ''} ${result?.recovery?.message || ''}`)) {
+            Core.log('daily', `⚠ [dailyQuests] "${name}" 게임 쪽 사정으로 못 함(경고, 사건 아님): ${detail}`);
+            subTaskReports.push({ name, ok: true, warning: true, excused: true, gameSide: true, detail });
+            return result;
+          }
+          subTaskReports.push({ name, ok: !failed, warning, detail,
+            ...(result && typeof result === 'object' && result.excused === true ? { excused: true } : {}) });
           return result;
         } catch (e) {
           if (Core.isInventoryLayoutStop?.(e)) {
             Core.log('daily', `⚠ [dailyQuests] "${name}" 인벤토리 화면이 바뀌어 자동 사용을 멈춤(아무것도 쓰지 않음, 경고): ${e.message}`);
             subTaskReports.push({ name, ok: true, warning: true, layoutStop: true, detail: e.message });
+            return false;
+          }
+          if (this.isElementStoneCharacterIssue(e) || this.isGameSideIssueText(`${e?.code || ''} ${e?.message || ''}`)) {
+            Core.log('daily', `⚠ [dailyQuests] "${name}" 게임 쪽 사정으로 못 함(경고, 사건 아님): ${e.message}`);
+            subTaskReports.push({ name, ok: true, warning: true, excused: true, gameSide: true, detail: e.message });
             return false;
           }
           Core.log('daily', `⚠ [dailyQuests] "${name}" 실패(다음 작업은 계속 진행): ${e.message}`);
@@ -7353,6 +7759,18 @@
         return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: Core.INVENTORY_LAYOUT_CHANGED,
           detail: `일간+주간 퀘스트 및 보상 ${subTaskReports.length}개 확인 / 인벤토리 화면 막힘 ${layoutStops.length}개(아무것도 쓰지 않음)${warnings.length ? `, 미완료 ${warnings.length}개` : ''}: ${exactDetails}` };
       }
+      // r65 (미니세션 12/07 "이런 캐릭터별 사정은 관문을 막지 않게"): 실패가 없고 미완료가 모두 캐릭터 사정
+      // (수리할 장비 없음·새 수리 방식, 그 때문에 남은 일간 숙제·보상)이면 경고로 끝낸다(사건·관문 멈춤 없음).
+      if (!failures.length && !layoutStops.length && warnings.length && warnings.every((item) => item.excused === true)) {
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: 'DAILY_QUEST_CHARACTER_EXCUSED',
+          detail: `일간+주간 퀘스트 및 보상 ${subTaskReports.length}개 확인 / 캐릭터 사정 미완료 ${warnings.length}개: ${exactDetails}` };
+      }
+      // r69 (미니세션 12/07 사용자 "데일리 돌아가게 해 … 새로 깨진 단계는 경고로 넘기고 그날 고쳐 다시 돌린다"):
+      // 실패가 없고 미완료(게임 쪽 사정 포함)만 남았으면 사건·관문 멈춤 없이 경고로 끝낸다(내용은 그대로 남김).
+      if (!failures.length && !layoutStops.length && warnings.length) {
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: 'DAILY_QUEST_INCOMPLETE_WARNING',
+          detail: `일간+주간 퀘스트 및 보상 ${subTaskReports.length}개 확인 / 미완료·게임 쪽 사정 ${warnings.length}개: ${exactDetails}` };
+      }
       if (failures.length || warnings.length) {
         const error = new Error(`일간·주간 후처리 ${failures.length}개 실패, ${warnings.length}개 미완료: ${exactDetails}`);
         // r28: only a sub-task failure is worth an incident stop; "미완료" alone is a normal state
@@ -7374,7 +7792,15 @@
       return result;
     }
     if (step === 'dungeon') {
-      await this.runCoreModule('dungeon');
+      try {
+        await this.runCoreModule('dungeon');
+      } catch (e) {
+        // r67 (미니세션 12/07 12:0x 수면양말 "없으면 사건 없이 경고로 넘기게 해 주세요. 관문은 막지 않게"):
+        // 속성의 돌을 상점에서 못 사거나 게임이 쓰지 않으면 던전은 경고로 넘긴다(아무것도 사지 않음).
+        if (!Modules.daily.isElementStoneCharacterIssue(e)) throw e;
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: e.code,
+          detail: `⚠ 던전 넘김(${e.code === 'ELEMENT_STONE_NOT_IN_SHOP' ? '상점에 속성의 돌 없음' : '속성의 돌이 적용되지 않음'}): ${e.message}` };
+      }
       const dungeonResult = await Modules.dungeon.verifyDailyCompletion(
         () => this.stopRequested || !Core.dailyActive
       );
@@ -7389,7 +7815,7 @@
         await Core.useAllRewardBoxes('dungeon');
       } catch (e) {
         rewardBoxWarning = e.message;
-        rewardBoxLayoutStop = Core.isInventoryLayoutStop?.(e);
+        rewardBoxLayoutStop = Core.isInventoryLayoutStop?.(e) || e?.code === 'ITEM_USE_NOT_APPLIED';   // r65: 게임이 안 연 상자는 경고
         Core.log('dungeon', `⚠ 보상 상자 자동 사용 실패(던전 완료 자체는 완료됨): ${e.message}`);
       }
       // r28: a reward-box refusal is an item-use failure (11/18 type); with the Operator's incident
@@ -7447,7 +7873,16 @@
           detail: '⚠ 컴포트 팩 없음 — 보스 프리셋을 쓸 수 없어 수호자 도전 후 포기만 진행(보스 처치 없음)',
         };
       }
-      const bossResult = await boss.runDailySelectedBosses();
+      let bossResult;
+      try {
+        bossResult = await boss.runDailySelectedBosses();
+      } catch (e) {
+        // r65 (미니세션 12/07 09:1x "서버가 사용을 적용하지 않는 경우라면 사건 없이 보스 단계를 넘어가게"):
+        // 속성의 돌을 눌렀는데 게임이 쓰지 않았으면 그 캐릭터 사정이다 — 경고로 다음 단계로 간다.
+        if (!Modules.daily.isElementStoneCharacterIssue(e)) throw e;
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: e.code,
+          detail: `⚠ 보스 넘김(${e.code === 'ELEMENT_STONE_NOT_IN_SHOP' ? '상점에 속성의 돌 없음' : '속성의 돌이 적용되지 않음'}): ${e.message}` };
+      }
       // ⚠ 사용자 요청(2026-08): 보스(그리고 던전)를 잡고 나면 보상으로 쌓이는
       // "N의 보상" 상자들을 전부 사용한다. 보상 상자 사용 자체가 실패해도
       // 보스 처치라는 본 목표는 이미 달성된 것이므로, 여기서 에러가 나도
@@ -7458,7 +7893,7 @@
         await Core.useAllRewardBoxes('boss');
       } catch (e) {
         rewardBoxWarning = e.message;
-        rewardBoxLayoutStop = Core.isInventoryLayoutStop?.(e);
+        rewardBoxLayoutStop = Core.isInventoryLayoutStop?.(e) || e?.code === 'ITEM_USE_NOT_APPLIED';   // r65: 게임이 안 연 상자는 경고
         Core.log('boss', `⚠ 보상 상자 자동 사용 실패(보스 처치 자체는 완료됨): ${e.message}`);
       }
       return rewardBoxWarning
@@ -7477,6 +7912,11 @@
         shouldCancel: () => this.stopRequested || !Core.dailyActive,
       });
       if (result.stopped) throw new Error('사용자가 일일 실행을 정지했습니다.');
+      // r68 (12/07 수면양말 12:01 심층던전도 "불의 돌 못 찾음"): 속성의 돌 사정은 던전·보스처럼 경고로 넘긴다.
+      if (!result.ok && Modules.daily.isElementStoneCharacterIssue(result.result)) {
+        return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: result.result.code,
+          detail: `⚠ 심층던전 넘김(${result.result.code === 'ELEMENT_STONE_NOT_IN_SHOP' ? '상점에 속성의 돌 없음' : '속성의 돌이 적용되지 않음'}): ${result.result.message || ''}` };
+      }
       if (!result.ok) {
         const error = new Error(result.message || result.code || '심층던전 실행 실패');
         error.code = result.code || null;
@@ -7866,7 +8306,9 @@
     if (hasProvidedRecoveryObservation) {
       const gateSkipped = Modules.daily.applyGateSkipSteps(steps, options.skipSteps);
       if (gateSkipped.length) {
-        Core.log('daily', `⏭ 결과 관문: ${gateSkipped.map((key) => DAILY_STEP_LABELS[key] || key).join(', ')} 단계는 이번 실행에서 뺌(같은 실패 2명 연속)`);
+        // 2026-12-02 r56: skipSteps는 결과 관문(같은 실패 2명 연속)과 사건 뒤 이어서 하기(이미 끝낸 단계)가 함께 쓴다.
+        // 돈땃쥐미 06:58 retry에서 끝낸 단계를 뺀 것을 "같은 실패 2명 연속"으로 적어 헷갈렸다.
+        Core.log('daily', `⏭ 이번 실행에서 뺀 단계: ${gateSkipped.map((key) => DAILY_STEP_LABELS[key] || key).join(', ')} (사건 뒤 이어서 하기면 이미 끝낸 단계, 아니면 결과 관문이 뺀 단계)`);
       }
     }
     if (
@@ -9489,7 +9931,13 @@
 
   Modules.daily.runCraftQuestJob = async function (shouldCancel = () => false) {
     if (shouldCancel()) return { ok: true, stopped: true, verified: false, outcome: 'STOPPED', code: 'STOPPED' };
+    this.lastCraftGameRejected = null;
     const attempted = await this.completeCraftQuestIfNeeded(shouldCancel);
+    if (!attempted && this.lastCraftGameRejected) {
+      // r69: 게임이 조합을 거절했다 - 그 캐릭터의 게임 쪽 사정이라 경고(보류)로 넘긴다.
+      return { ok: true, verified: false, outcome: 'DEFERRED', excused: true, code: 'CRAFT_QUEST_GAME_REJECTED',
+        message: `게임이 조합하지 않음(알림: ${this.lastCraftGameRejected})` };
+    }
     if (!attempted) return { ok: false, verified: false, outcome: 'ACTION_FAILED', code: 'CRAFT_QUEST_ACTION_FAILED' };
     if (shouldCancel()) return { ok: true, stopped: true, verified: false, outcome: 'STOPPED', code: 'STOPPED' };
     const requirement = await this.readQuestRequirement('일간', '장인 정신', shouldCancel);
@@ -9555,6 +10003,13 @@
     if (!(await selectTab('대장간'))) {
       Core.log('daily', '⚠ 대장간 수리 탭을 선택하지 못했습니다.');
       return false;
+    }
+    // r71: 12/07 패치로 대장간이 카드 고르기 화면이 됐다 — 장비 카드([role=checkbox])를 골라 아래 "수리 (N G)"를 누르고,
+    // "장비 수리" 창이 뜨면 "수리"를 누른다. 실패하면 최대 내구도가 1,000 줄지만 원래 있던 일이고 쇠망치로 다시 올린다
+    // (사용자 12/07 19:05). 위험을 줄이려고 덜 찬 정도가 가장 작은 장비 하나만 고친다.
+    if (await Core.waitFor(() => Core.gameElements('[aria-label="수리할 장비"]').some(Core.isElementVisible) || null,
+      3000, 200, shouldCancel)) {
+      return this.repairOneOnCardBlacksmith(selectTab, shouldCancel);
     }
 
     const findPagination = () => {
@@ -9625,12 +10080,94 @@
       }
     }
     Core.log('daily', '⚠ 무기·방어구·장신구 전체 페이지에서 수리 가능한 장비를 찾지 못했습니다.');
-    return false;
+    return 'NO_REPAIRABLE';
+  };
+
+  // r71 (12/07 19:1x 돈땃쥐미 실화면): 새 대장간 카드 화면에서 장비 하나를 수리한다.
+  // 카드 [aria-label="수리할 장비"] [role=checkbox][aria-checked], 아래 줄 "내구도 a/b"(덜 찼으면 "수리비 cG"),
+  // 고르면 "수리 (N G)" 버튼, 확인 창 "장비 수리"(수리/취소)는 뜰 수도 안 뜰 수도 있다. 수리 뒤 고르기가 풀린다.
+  Modules.daily.repairOneOnCardBlacksmith = async function (selectTab, shouldCancel = () => false) {
+    const group = () => Core.gameElements('[aria-label="수리할 장비"]').find(Core.isElementVisible) || null;
+    const cards = () => [...(group()?.querySelectorAll('[role="checkbox"]') || [])];
+    const durability = (card) => {
+      const m = String(card.textContent || '').match(/내구도\s*([\d,]+)\s*\/\s*([\d,]+)/);
+      return m ? { current: Number(m[1].replace(/,/g, '')), max: Number(m[2].replace(/,/g, '')) } : null;
+    };
+    const nameOf = (card) => (card.querySelector('.item-card-name')?.textContent || '').trim();
+    const repairButton = () => {
+      const found = Core.gameElements('button').filter((b) => Core.isElementVisible(b) && !b.disabled &&
+        /^수리 \([\d,]+\s*G\)$/.test(b.textContent.trim()));
+      return found.length === 1 ? found[0] : null;
+    };
+    const confirmDialog = () => Core.gameElements('[role="dialog"]').find((d) => Core.isElementVisible(d) &&
+      d.textContent.includes('장비 수리') && d.textContent.includes('수리하시겠습니까')) || null;
+    for (const category of ['무기', '방어구', '장신구']) {
+      if (shouldCancel()) return false;
+      if (!(await selectTab(category))) {
+        Core.log('daily', `⚠ 대장간 ${category} 탭을 선택하지 못했습니다.`);
+        return false;
+      }
+      await Core.waitFor(() => cards().length || null, 3000, 200, shouldCancel);
+      if (cards().some((c) => c.getAttribute('aria-checked') === 'true')) {
+        Core.log('daily', `⚠ 대장간 ${category}에 이미 골라진 장비가 있어 수리하지 않습니다.`);
+        return false;
+      }
+      const damaged = cards().map((card) => ({ card, name: nameOf(card), d: durability(card) }))
+        .filter((x) => x.name && x.d && x.d.current < x.d.max)
+        .sort((a, b) => (a.d.max - a.d.current) - (b.d.max - b.d.current));
+      // r72 (12/07 23:18 호비 '대장간 무기 "어둠의 인도자" 카드가 하나가 아닙니다'): 같은 이름 장비가 여럿일 수 있다.
+      // 카드는 아이템마다 다른 data-item-id로 가린다. 하나로 정해지는 첫 후보를 고치고, 없으면 다음 탭으로 간다.
+      const idOf = (card) => card.getAttribute('data-item-id') || '';
+      const target = damaged.find((x) => idOf(x.card) && cards().filter((c) => idOf(c) === idOf(x.card)).length === 1);
+      if (!target) {
+        if (damaged.length) Core.log('daily', `대장간 ${category}: 덜 찬 장비 ${damaged.length}개를 하나로 가리지 못해 다음 탭을 봅니다.`);
+        continue;
+      }
+      const targetId = idOf(target.card);
+      const findCard = () => cards().find((c) => idOf(c) === targetId) || null;
+      if (!(await Core.safeClick(findCard, { beforeMin: 400, beforeMax: 700, afterMin: 500, afterMax: 800, shouldCancel })) ||
+        !(await Core.waitFor(() => findCard()?.getAttribute('aria-checked') === 'true', 5000, 200, shouldCancel))) {
+        Core.log('daily', `⚠ 대장간 ${category} "${target.name}" 카드를 고르지 못했습니다.`);
+        return false;
+      }
+      if (!(await Core.waitFor(repairButton, 5000, 200, shouldCancel)) ||
+        !(await Core.safeClick(repairButton, { beforeMin: 500, beforeMax: 900, afterMin: 700, afterMax: 1100, shouldCancel }))) {
+        Core.log('daily', '⚠ 수리 버튼 클릭에 실패했습니다.');
+        return false;
+      }
+      const asked = await Core.waitFor(() => confirmDialog() ||
+        (findCard()?.getAttribute('aria-checked') !== 'true' ? 'done' : null), 5000, 200, shouldCancel);
+      if (asked && asked !== 'done') {
+        await Core.humanDelay(700, 900);   // 공용 확인창 300ms 가드
+        const ok = [...asked.querySelectorAll('button')].find((b) => b.textContent.trim() === '수리' && !b.disabled);
+        if (!ok) {
+          Core.log('daily', '⚠ "장비 수리" 창의 "수리" 버튼이 없습니다.');
+          return false;
+        }
+        ok.click();
+        if (!(await Core.waitFor(() => (confirmDialog() ? null : true), 8000, 200))) {
+          Core.log('daily', '⚠ "장비 수리" 창이 닫히지 않았습니다.');
+          return false;
+        }
+      }
+      const after = await Core.waitFor(() => { const c = findCard(); const d = c && durability(c); return d && d.current === d.max ? d : null; }, 10000, 300, shouldCancel);
+      const toast = Core.gameElements('[role="alert"]').map((t) => t.textContent.trim()).find((t) => t.includes('수리')) || '';
+      Core.log('daily', `일일 퀘스트용 장비 수리 1회: ${category} ${target.name} ${target.d.current}/${target.d.max} → ${after ? `${after.current}/${after.max}` : '확인 못 함'}${toast ? ` (${toast})` : ''}`);
+      return true;
+    }
+    Core.log('daily', '⚠ 무기·방어구·장신구에서 수리할 장비를 찾지 못했습니다.');
+    return 'NO_REPAIRABLE';
   };
 
   Modules.daily.runRepairQuestJob = async function (shouldCancel = () => false) {
     if (shouldCancel()) return { ok: true, stopped: true, verified: false, outcome: 'STOPPED', code: 'STOPPED' };
     const attempted = await this.completeRepairQuestIfNeeded(shouldCancel);
+    // r65 (12/07 룰루비데 09:12): 수리할 장비가 없으면 그 캐릭터 사정이다 — 실패가 아니라 보류이고,
+    // 이 때문에 남는 일간 미완료·보상 미수령은 사건·관문 멈춤으로 올리지 않는다(excused).
+    if (attempted === 'NO_REPAIRABLE') {
+      return { ok: true, verified: false, outcome: 'DEFERRED', excused: true,
+        code: 'REPAIR_QUEST_NO_REPAIRABLE_EQUIPMENT', message: '수리할 장비 없음' };
+    }
     if (!attempted) return { ok: false, verified: false, outcome: 'ACTION_FAILED', code: 'REPAIR_QUEST_ACTION_FAILED' };
     if (shouldCancel()) return { ok: true, stopped: true, verified: false, outcome: 'STOPPED', code: 'STOPPED' };
     const ready = await this.ensureQuestProgressTab('일간', shouldCancel);
@@ -9795,8 +10332,22 @@
         await Core.humanDelay(700, 900);
         const confirmBtn = [...dialog.querySelectorAll('button')].find((b) => b.textContent.trim() === '조합');
         if (confirmBtn && !confirmBtn.disabled) {
+          const knownAlerts = new Set(Core.gameElements('[role="alert"]'));
           confirmBtn.click();
           await Core.humanDelay(1000, 1600);
+          // r69 (12/07 돈땃쥐미 12:55): 게임이 조합을 거절하면(서버 오류) "조합 확인" 창이 그대로 남는다. 창이 닫힌 것을
+          // 확인한 뒤에만 조합한 것으로 본다. 남아 있으면 게임 알림을 남기고 "취소"로 닫은 뒤 경고로 넘긴다(다시 누르지 않음).
+          const closed = await Core.waitFor(() => (dialog.isConnected === false || !Core.isElementVisible(dialog) ? true : null), 8000, 250);
+          if (!closed) {
+            const notice = Core.gameElements('[role="alert"]').filter((a) => !knownAlerts.has(a) && Core.isElementVisible(a))
+              .map((a) => a.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ').slice(0, 200);
+            await cancelCraftDialog();
+            Core.log('daily', `⚠ "${label}" 조합을 눌렀지만 게임이 조합하지 않음(창이 그대로) · 게임 알림: ${notice || '없음'} → 다시 누르지 않고 넘어감`);
+            Core.logItemAction('daily', { stage: '일일 퀘스트 장인 정신', action: '조합', item: label, quantity: 1,
+              before: null, after: null, extra: `적용 안 됨 · 알림: ${notice || '없음'}` });
+            this.lastCraftGameRejected = notice || '게임 알림 없음';
+            return 'stop';
+          }
           Core.log('daily', `일일 퀘스트용 아이템 조합 시도 완료: ${label}`);
           // 2026-11-18(r9, 사용자 "뭘 사용했는지 왜 로그에 안 남겨"): 무엇을 어떤 투입량으로 조합했는지 남긴다.
           Core.logItemAction('daily', { stage: '일일 퀘스트 장인 정신', action: '조합', item: label, quantity: 1,
@@ -9866,6 +10417,13 @@
     }
     await this.waitForQuestRows(labels, shouldCancel);
     if (shouldCancel()) return { ok: true, stopped: true, verified: false, outcome: 'STOPPED', code: 'STOPPED' };
+    // r69 (12/07 수면양말 12:04·달빛뱁새 13:54): 덜 그려진 화면이면 탭을 다시 골라 최대 3번 다시 읽는다.
+    for (let retry = 1; retry <= 3 && !shouldCancel() &&
+        labels.some((label) => { const r = this.readQuestProgressRow(label); return r.count !== 1 || !r.valid; }); retry++) {
+      Core.log('daily', `일간 숙제 행을 다 읽지 못함 → 탭을 다시 골라 다시 읽기 ${retry}/3`);
+      await this.redrawQuestTab?.('일간', shouldCancel);
+      await this.waitForQuestRows(labels, shouldCancel);
+    }
 
     const progress = {};
     const issues = [];
@@ -10179,6 +10737,10 @@
     if (dailyMissing('던전 탐험')) {
       await reconcileDaily('던전 탐험', '던전 숙제 복구', async () => {
         const detail = await this.runStep('dungeon');
+        // r69: 속성의 돌 사정으로 던전을 넘겼으면(경고) 실패가 아니라 보류다.
+        if (detail && typeof detail === 'object' && this.isElementStoneCharacterIssue?.(detail)) {
+          return { ok: true, verified: false, outcome: 'DEFERRED', excused: true, code: detail.code, message: detail.detail };
+        }
         return { ok: true, verified: true, outcome: 'SUCCESS', code: 'QUEST_DUNGEON_OWNER_RERUN', detail };
       });
       await refreshWeeklyAudit();
@@ -10202,12 +10764,12 @@
       await this.ensureDailyBossChallengeIfNeeded(shouldCancel)
     );
 
-    await reconcileDaily('장인 정신', '아이템 조합 숙제 복구', async () =>
+    const craftExcused = (await reconcileDaily('장인 정신', '아이템 조합 숙제 복구', async () =>
       await this.runCraftQuestJob(shouldCancel)
-    );
-    await reconcileDaily('대장간 이용', '장비 수리 숙제 복구', async () =>
+    ))?.excused === true;
+    const repairExcused = (await reconcileDaily('대장간 이용', '장비 수리 숙제 복구', async () =>
       await this.runRepairQuestJob(shouldCancel)
-    );
+    ))?.excused === true;
 
     // 레어맵 전용 매크로는 게임 내 기능으로 대체되어 제거됨.
     // 퀘스트 진행/보상은 실제 audit를 유지하고 폐기한 owner를 호출하지 않는다.
@@ -10281,8 +10843,14 @@
       ? await runSubTask('일간 8개 숙제 최종 확인', async () => {
         const audit = await auditScope('일간', dailyAudit);
         // 남은 미완료가 Daily에서 뺀 '한가로운 낚시'뿐이면 이슈로 올리지 않는다.
-        if (audit?.outcome !== 'INCOMPLETE' || !Array.isArray(audit.incomplete) ||
-            !audit.incomplete.every((label) => label === '한가로운 낚시')) return audit;
+        if (audit?.outcome !== 'INCOMPLETE' || !Array.isArray(audit.incomplete)) return audit;
+        // r65: 수리할 장비가 없어(또는 새 수리 방식이라) 못 한 "대장간 이용"과 낚시만 남았으면 캐릭터 사정이다.
+        if (repairExcused && audit.incomplete.includes('대장간 이용') &&
+            audit.incomplete.every((label) => label === '한가로운 낚시' || label === '대장간 이용' ||
+              (craftExcused && label === '장인 정신'))) {
+          return { ...audit, excused: true };
+        }
+        if (!audit.incomplete.every((label) => label === '한가로운 낚시')) return audit;
         return reuse.remember({ ...audit, outcome: 'FISHING_EXCLUDED', code: 'DAILY_QUEST_FISHING_EXCLUDED',
           message: '한가로운 낚시는 Daily에서 제외(나머지 7개 완료)' }, '일간');
       })
@@ -10312,7 +10880,12 @@
     // 확인하고, runQuestRewardJob이 활성/비활성 control을 기준으로 수령 여부를
     // 최종 결정하게 한다. 판독 자체가 실패한 경우에는 계속 fail-closed 한다.
     if (scopes.daily && finalDaily?.ok && finalDaily?.verified) {
-      await runSubTask('일간 보상 수령', () => this.runQuestRewardJob('일간', shouldCancel, reuse));
+      await runSubTask('일간 보상 수령', async () => {
+        const reward = await this.runQuestRewardJob('일간', shouldCancel, reuse);
+        // r65: 캐릭터 사정으로 보상 기준(7/8)에 못 미쳐 못 받은 것은 같은 사정으로 센다.
+        return finalDaily.excused === true && reward?.ok !== false && reward?.outcome === 'INCOMPLETE'
+          ? { ...reward, excused: true } : reward;
+      });
     }
     // 주간도 일간과 동일하게 실제 보상 control이 권위다. 주간 역시
     // 8개 중 7개 완료에서 보상 수령이 가능하므로, 최종 진행도 판독이
@@ -11469,9 +12042,12 @@
   };
 
   Modules.arena.isRegistrationScreen = function () {
-    return location.pathname.replace(/\/$/, '') === '/arena' &&
-      !!Core.findButtonByText('아레나 등록') &&
-      Core.bodyText().includes('아레나 등록 버튼을 눌러');
+    if (location.pathname.replace(/\/$/, '') !== '/arena' || !Core.findButtonByText('아레나 등록')) return false;
+    // 2026-12-07 game build 6d007e2b: the "아레나 등록 버튼을 눌러, …" line is gone (Arena bundle has only the
+    // 아레나 등록 button, "등록하면 매주 진행되는 아레나에 참여합니다" and the off-period line); a screen with the
+    // button and no battle counter is the registration screen.
+    const text = Core.bodyText();
+    return text.includes('아레나 등록 버튼을 눌러') || !text.includes('오늘 전투 횟수');
   };
 
   Modules.arena.isBattleScreen = function () {
@@ -12373,6 +12949,8 @@
     };
   };
 
+  Modules.rejob.MAP_DIALOG_TITLES = ['지도 아이템 사용하기', '지도 사용'];
+
   Modules.rejob.getHiddenRoomMapOption = function (dialog) {
     // 2026-11-18(r9): 포함 일치("…숨겨진 방의 지도…"가 들어간 다른 지도)로 고르지 않는다. 항목 안에 글자가 정확히
     // "숨겨진 방의 지도"(뒤에 "x수량"만 허용)인 요소가 있어야 한다. 없으면 null → 누르지 않고 멈춤.
@@ -12446,7 +13024,8 @@
       await mod.clickDelayWait();
 
       const dialog = await Core.retryStep('"지도 아이템 사용하기" 모달 찾기', () => {
-        const titleEl = [...document.querySelectorAll('h1, h2, h3')].find((el) => el.textContent.trim() === '지도 아이템 사용하기');
+        // 2026-12-07 game build 6d007e2b: the window is now titled "지도 사용" (1개 사용 / 연속 사용 tabs).
+        const titleEl = [...document.querySelectorAll('h1, h2, h3')].find((el) => mod.MAP_DIALOG_TITLES.includes(el.textContent.trim()));
         return titleEl ? titleEl.closest('[role="dialog"]') : null;
       });
       if (!dialog) {
@@ -12478,12 +13057,14 @@
         return null;
       }
 
-      const useBtn = [...dialog.querySelectorAll('button')].find((b) => b.textContent.trim() === '사용하기');
+      // new window: only the single-use tab shows "1개 사용하기" (the continuous tab shows "연속 사용 예약", never pressed)
+      const useBtn = [...dialog.querySelectorAll('button')].find((b) => ['사용하기', '1개 사용하기'].includes(b.textContent.trim()));
       if (!useBtn) {
         Core.notifyStopped('rejob', '"사용하기" 버튼을 찾지 못했습니다.');
         return null;
       }
-      const mapCount = (String(option.textContent || '').match(/[xX×]\s*([\d,]+)/) || [])[1];
+      const optionText = String(option.textContent || '');
+      const mapCount = (optionText.match(/[xX×]\s*([\d,]+)/) || optionText.match(/([\d,]+)\s*개\s*$/) || [])[1];
       useBtn.click();
       await mod.clickDelayWait();
       // 2026-11-18(r9, 사용자 "뭘 사용했는지 왜 로그에 안 남겨")
@@ -12497,11 +13078,11 @@
       // 2026-11-18(r9): 지도를 쓴 뒤 결과를 확인하지 못했으면 다른 지도를 또 쓰지 않는다(예전: 처음부터 최대 3번 다시 씀).
       // 지도 창이 아직 열려 있으면(사용이 안 된 경우) 닫고 멈춘다.
       const leftoverDialog = [...document.querySelectorAll('h1, h2, h3')].find(
-        (el) => el.textContent.trim() === '지도 아이템 사용하기'
+        (el) => mod.MAP_DIALOG_TITLES.includes(el.textContent.trim())
       );
       if (leftoverDialog) {
         const dlg = leftoverDialog.closest('[role="dialog"]');
-        const cancelBtn = dlg && [...dlg.querySelectorAll('button')].find((b) => b.textContent.trim() === '취소');
+        const cancelBtn = dlg && [...dlg.querySelectorAll('button')].find((b) => ['취소', '닫기'].includes(b.textContent.trim()));
         if (cancelBtn) {
           cancelBtn.click();
           await mod.clickDelayWait();
@@ -13719,6 +14300,11 @@
   Modules.autohunt.verifyDailyCompletion = async function (
     shouldCancel = Core.defaultShouldCancel
   ) {
+    // r60: 포션 살 골드가 없어 끝낸 사냥은 데자브 상점에 서 있고 행동력이 남는 것이 맞다(경고, 사건 아님).
+    if (this.potionGoldShortEnded) {
+      return { __dailyStepResult: true, warning: true, incidentWorthy: false, code: 'POTION_GOLD_SHORT',
+        detail: `포션 골드 부족으로 자동사냥만 끝냄 — ${this.potionGoldShortEnded}` };
+    }
     const onGround = await this.ensureOnGround(
       this.config.groundSuffix,
       this.config.floor,
@@ -13813,6 +14399,14 @@
         await Core.buyEmergencyPotion(potionType, 'autohunt');
       }
     } catch (e) {
+      // 2026-12-05 r60 (돈땃쥐미 07:58): 살 골드가 없는 것은 화면 이상이 아니다. 사건 없이 경고 한 줄을 남기고
+      // 자동사냥만 끝낸다(여관 회복만으로 이어 가면 패배·회복을 되풀이한다). 일일은 경고로 다음 단계로 간다.
+      if (e?.code === 'POTION_GOLD_SHORT') {
+        mod.potionGoldShortEnded = `${label}: ${e.message}`;
+        Core.log('autohunt', `⚠ ${label}을 살 골드가 없어 자동사냥만 끝냅니다(사건 아님): ${e.message}`);
+        Core.notifyCompleted('autohunt', `포션 골드 부족으로 자동사냥 종료: ${e.message}`);
+        return false;
+      }
       Core.notifyStopped('autohunt', `${label} 구매에 실패해 정지합니다: ${e.message}`);
       return false;
     }
@@ -14231,7 +14825,8 @@
       }
     }
     // 착용 장비는 탭마다 1페이지 맨 위에 있다(10/26 미나 무기·방어구·장신구 실측).
-    const readRow = () => {
+    const compact = (text) => String(text || '').replace(/\s+/g, '');
+    const readTableRow = () => {
       const rows = Core.gameElements('tbody tr').filter((tr) => Core.isElementVisible(tr) && tr.children.length >= 4 &&
         tr.children[0].textContent.includes('(장착 중)') && tr.children[0].textContent.trim().startsWith(item.name));
       if (rows.length !== 1) return null;
@@ -14239,11 +14834,90 @@
       const button = rows[0].querySelector('button');
       return durability && button ? { ...durability, button, action: button.textContent.trim() } : null;
     };
+    // 2026-12-02 r56 (돈땃쥐미 06:58 "대장간 목록에서 착용 중인 장비 줄을 찾지 못했습니다" 2번): 대장간 목록이 표에서
+    // 카드로 바뀌었다(번들 Blacksmith-CyJQ3Mtc). [role=group][aria-label="수리할 장비"] 안의 [data-item-id] 카드,
+    // 착용 장비는 .item-card-name 바로 위 "장착 중" 줄, 그 아래 "내구도 a/b · 수리비 cG" 줄, 오른쪽
+    // [data-item-info-outside] 안에 버튼 하나("수리"/"복구", aria-label "<이름> 수리|복구").
+    const readCardRow = () => {
+      const groups = Core.gameElements('[role="group"]').filter((g) => g.getAttribute('aria-label') === '수리할 장비' && Core.isElementVisible(g));
+      if (groups.length !== 1) return null;
+      const equipped = [...groups[0].querySelectorAll('[data-item-id]')].filter((card) => {
+        const nameEl = card.querySelector('.item-card-name');
+        return nameEl && nameEl.previousElementSibling?.textContent.trim() === '장착 중';
+      });
+      if (equipped.length !== 1) return null;
+      const nameEl = equipped[0].querySelector('.item-card-name');
+      if (!compact(nameEl.textContent).startsWith(compact(item.name))) return null;
+      const footer = [...nameEl.parentElement.children].find((el) => /^내구도\s/.test(el.textContent.trim()));
+      const durability = parseDurability(footer?.textContent.trim().replace(/^내구도\s*/, '').replace(/\s*·.*$/, ''));
+      const buttons = [...equipped[0].querySelectorAll('[data-item-info-outside] button')];
+      if (buttons.length !== 1) return null;
+      return durability ? { ...durability, button: buttons[0], action: buttons[0].textContent.trim() } : null;
+    };
+    // r71 (12/07 19:1x 돈땃쥐미 실화면): 0시 패치로 대장간이 여러 개 고르기 화면이 됐다(번들 Blacksmith-CEn1GjyW).
+    // 카드 [data-item-id][role=checkbox][aria-checked]에는 버튼이 없고, 카드를 눌러 고르면 아래(또는 옆)에
+    // "수리 (N G)"(고른 것 중 덜 찬 장비가 있을 때) 또는 "복구"(가득 찬 장비 하나만 골랐을 때)가 뜬다.
+    // 카드 아래 줄은 "내구도 a/b" (+ 덜 찼으면 "수리비 cG"). 수리 확인 창 "장비 수리"는 뜰 수도, 안 뜰 수도 있다
+    // (19:1x는 바로 수리됨). 복구 창은 예전과 같다. 실패로 최대 내구도가 줄면 쇠망치로 다시 올린다(사용자 12/07 19:05).
+    const readNewCardDurability = () => {
+      const groups = Core.gameElements('[role="group"]').filter((g) => g.getAttribute('aria-label') === '수리할 장비' && Core.isElementVisible(g));
+      if (groups.length !== 1) return null;
+      const equipped = [...groups[0].querySelectorAll('[data-item-id]')].filter((card) => {
+        const nameEl = card.querySelector('.item-card-name');
+        return nameEl && nameEl.previousElementSibling?.textContent.trim() === '장착 중';
+      });
+      if (equipped.length !== 1) return null;
+      const card = equipped[0];
+      const nameEl = card.querySelector('.item-card-name');
+      if (!compact(nameEl.textContent).startsWith(compact(item.name))) return null;
+      if (card.querySelectorAll('[data-item-info-outside] button').length) return null;   // 예전 카드(버튼 있음)는 readCardRow
+      if (card.getAttribute('role') !== 'checkbox') return null;
+      const m = String(card.textContent || '').match(/내구도\s*([\d,]+)\s*\/\s*([\d,]+)/);
+      if (!m) return null;
+      const current = Number(m[1].replace(/,/g, ''));
+      const max = Number(m[2].replace(/,/g, ''));
+      return { current, max, newUi: true, card, group: groups[0], action: current < max ? '수리' : '복구' };
+    };
+    const readRow = () => readCardRow() || readTableRow() || readNewCardDurability();
     let row = await Core.waitFor(readRow, 8000, 250, shouldCancel);
     if (!row) fail('대장간 목록에서 착용 중인 장비 줄을 찾지 못했습니다');
+    // 새 화면: 착용 카드 하나만 고르고, 그때 뜨는 수리/복구 버튼 하나를 돌려준다(누르지는 않는다).
+    const newUiButton = async (action) => {
+      const now = readNewCardDurability();
+      if (!now) fail('대장간 목록에서 착용 중인 장비 카드를 다시 찾지 못했습니다');
+      const others = [...now.group.querySelectorAll('[role="checkbox"][aria-checked="true"]')].filter((c) => c !== now.card);
+      if (others.length) fail(`대장간에 다른 장비 ${others.length}개가 이미 골라져 있습니다`);
+      if (now.card.getAttribute('aria-checked') !== 'true') {
+        if (!(await Core.safeClick(() => readNewCardDurability()?.card, { beforeMin: 400, beforeMax: 700, afterMin: 500, afterMax: 800, shouldCancel }))) fail('장비 카드를 고르지 못했습니다');
+        if (!(await Core.waitFor(() => readNewCardDurability()?.card.getAttribute('aria-checked') === 'true', 5000, 200, shouldCancel))) fail('장비 카드가 골라지지 않았습니다');
+      }
+      if (!(await Core.waitFor(() => findNewUiButton(action), 5000, 200, shouldCancel))) fail(`장비를 고른 뒤 "${action}" 버튼을 하나로 찾지 못했습니다`);
+      return () => findNewUiButton(action);   // 누를 때 다시 찾는다(다시 그려져도 같은 버튼)
+    };
+    const findNewUiButton = (action) => {
+      const match = (b) => (action === '수리' ? /^수리 \([\d,]+\s*G\)$/.test(b.textContent.trim()) : b.textContent.trim() === '복구');
+      const found = Core.gameElements('button').filter((b) => Core.isElementVisible(b) && !b.disabled && match(b));
+      return found.length === 1 ? found[0] : null;
+    };
+    this.newUiButton = newUiButton;
 
     if (row.action === '수리') {
-      if (!(await Core.safeClick(() => readRow()?.button, { beforeMin: 500, beforeMax: 900, afterMin: 700, afterMax: 1100, shouldCancel }))) fail('수리 버튼을 누르지 못했습니다');
+      if (row.newUi) {
+        const findButton = await newUiButton('수리');
+        if (!(await Core.safeClick(findButton, { beforeMin: 500, beforeMax: 900, afterMin: 700, afterMax: 1100, shouldCancel }))) fail('수리 버튼을 누르지 못했습니다');
+      } else if (!(await Core.safeClick(() => readRow()?.button, { beforeMin: 500, beforeMax: 900, afterMin: 700, afterMax: 1100, shouldCancel }))) fail('수리 버튼을 누르지 못했습니다');
+      // r56: 새 화면은 "수리 확인" 창(수리 / 취소, "다시 묻지 않기"는 켜지 않음)을 먼저 띄울 수 있다. 수리는 원래 하던 일이라 그 창의 "수리"를 누른다.
+      // r71: 12/07 화면의 창 제목은 "장비 수리"다.
+      const repairConfirm = () => Core.gameElements('[role="dialog"]').find((d) => Core.isElementVisible(d) &&
+        (d.textContent.includes('수리 확인') || d.textContent.includes('장비 수리')) && d.textContent.includes('수리하시겠습니까')) || null;
+      const asked = await Core.waitFor(() => repairConfirm() || (readRow()?.action === '복구' ? 'done' : null), 5000, 200, shouldCancel);
+      if (asked && asked !== 'done') {
+        await Core.humanDelay(700, 900);   // 공용 확인창 300ms 가드
+        const ok = [...asked.querySelectorAll('button')].find((b) => b.textContent.trim() === '수리' && !b.disabled);
+        if (!ok) fail('수리 확인 창의 "수리" 버튼이 없습니다');
+        ok.click();
+        if (!(await Core.waitFor(() => (repairConfirm() ? null : true), 8000, 200))) fail('수리 확인 창이 닫히지 않았습니다');
+      }
       row = await Core.waitFor(() => { const r = readRow(); return r && r.action === '복구' && r.current === r.max ? r : null; }, 10000, 300, shouldCancel);
       if (!row) fail('수리 후 내구도가 가득 차지 않았습니다');
       const toast = Core.gameElements('[role="alert"]').map((t) => t.textContent.trim()).find((t) => t.includes('수리')) || '';
@@ -14253,18 +14927,33 @@
     }
 
     let capped = false;
+    let shortage = null;
     for (const step of this.durabilityPlan(row.max)) {
       if (shouldCancel()) return;
       const before = readRow();
       if (!before) fail('대장간 목록에서 착용 중인 장비 줄을 다시 찾지 못했습니다');
       if (before.action !== '복구') { capped = true; break; }   // 복구 한도에 닿아 버튼이 없어진 경우
       const added = await this.useDurabilityHammer(before, step, shouldCancel, fail);
+      if (added && typeof added === 'object' && added.shortage) { shortage = added.shortage; break; }   // r58: 쇠망치 부족
       if (added === 0) { capped = true; break; }                 // 창의 "한도까지 0개"
       const after = await Core.waitFor(() => { const r = readRow(); return r && r.max === before.max + added ? r : null; }, 10000, 300, shouldCancel);
+      if (!after && this.lastHammerUsed?.uncertain && readRow()?.max === before.max) {
+        // r58: 창에 수량 표시가 없어(1개 이하) 1개를 눌렀는데 오르지 않았다 = 쇠망치가 없었다
+        shortage = { text: '쇠망치가 없어(창에 보유 수량 표시 없음) 올리지 못했습니다' };
+        break;
+      }
       if (!after) fail(`쇠망치 사용 후 최대 내구도가 ${before.max} → ${before.max + added}로 오르지 않았습니다`);
-      Core.log('autohunt', `${item.name} 최대 내구도 ${before.max} → ${after.max} (${added === 5000 && step.kind === 'advanced' ? '고급 쇠망치 1개' : `쇠망치 ${added / 1000}개`})`);
+      const used = this.lastHammerUsed;   // r56: what the dialog really used (고급이 없으면 쇠망치 5개)
+      Core.log('autohunt', `${item.name} 최대 내구도 ${before.max} → ${after.max} (${used?.kind === 'advanced' ? `고급 쇠망치 ${used.count}개` : `쇠망치 ${used?.count ?? added / 1000}개`})`);
       row = after;
       if (added < (step.kind === 'advanced' ? 5000 : step.count * 1000)) { capped = true; break; }   // 한도가 수량을 줄였다
+    }
+    // 2026-12-04 r58 (돈땃쥐미 12/03 18:27 · 12/04 00:45 · 06:17 "쇠망치가 3개뿐이라 5개를 쓸 수 없습니다 — 사냥하지
+    // 않습니다" 3번, 사건·관문 HOLD): 최대 내구도를 못 올려도 방금 수리로 현재 내구도는 가득 차 있다. 고급 쇠망치가
+    // 있으면 이미 그것을 썼고(없을 때만 쇠망치 5개), 그래도 모자라면 쇠망치는 쓰지 않고 경고 한 줄 뒤 그대로 사냥한다.
+    if (shortage) {
+      Core.log('autohunt', `⚠ ${item.name} 최대 내구도 ${row.max}: ${shortage.text} — 쇠망치를 쓰지 않고 지금 내구도 ${row.current}/${row.max}로 사냥합니다(쇠망치: 조합 나무 막대기+코크스+철광석).`);
+      return;
     }
     if (capped) Core.log('autohunt', `${item.name} 최대 내구도 ${row.max}: 복구 한도에 닿아 ${DURABILITY_TARGET_MAX}까지 올리지 못했습니다. 그대로 사냥합니다.`);
     else if (row.max < DURABILITY_TARGET_MAX) Core.log('autohunt', `${item.name} 최대 내구도 ${row.max}: 1,000 단위로만 올릴 수 있어 여기까지 올렸습니다.`);
@@ -14273,41 +14962,71 @@
   // 복구 창 하나를 열어 쇠망치를 쓰고, 실제로 늘린 양을 돌려준다. 확인할 수 없으면 창을 취소하고 멈춘다.
   Modules.autohunt.useDurabilityHammer = async function (row, step, shouldCancel, fail) {
     const findDialog = () => Core.gameElements('[role="dialog"]').find((d) => Core.isElementVisible(d) && d.textContent.includes('내구도 복구 확인')) || null;
+    // r56: 2개 이상이면 "내구도 복구 재확인"(사용 / 취소) 창이 한 번 더 뜬다(번들 Blacksmith-CyJQ3Mtc).
+    const findReconfirm = () => Core.gameElements('[role="dialog"]').find((d) => Core.isElementVisible(d) && d.textContent.includes('내구도 복구 재확인')) || null;
     const option = (kind) => [...(findDialog()?.querySelectorAll('button') || [])].find((b) =>
       kind === 'advanced' ? b.textContent.trim().startsWith('고급 쇠망치') : b.textContent.trim().startsWith('쇠망치')) || null;
     const optionCount = (kind) => { const m = option(kind)?.textContent.match(/([\d,]+)\s*개\s*$/); return m ? Number(m[1].replace(/,/g, '')) : null; };
     const cancel = async () => {
-      const button = [...(findDialog()?.querySelectorAll('button') || [])].find((b) => b.textContent.trim() === '취소');
-      if (button) { button.click(); await Core.waitFor(() => (findDialog() ? null : true), 8000, 200); }
+      for (const find of [findReconfirm, findDialog]) {
+        const button = [...(find()?.querySelectorAll('button') || [])].find((b) => b.textContent.trim() === '취소');
+        if (button) { button.click(); await Core.waitFor(() => (find() ? null : true), 8000, 200); }
+      }
     };
-    if (!(await Core.safeClick(() => row.button, { beforeMin: 500, beforeMax: 900, afterMin: 500, afterMax: 800, shouldCancel }))) fail('복구 버튼을 누르지 못했습니다');
+    this.lastHammerUsed = null;
+    // r71: 새 대장간 화면은 카드를 고른 뒤 뜨는 "복구" 버튼을 누른다.
+    const findRestore = row.newUi ? await this.newUiButton('복구') : () => row.button;
+    if (!(await Core.safeClick(findRestore, { beforeMin: 500, beforeMax: 900, afterMin: 500, afterMax: 800, shouldCancel }))) fail('복구 버튼을 누르지 못했습니다');
     if (!(await Core.waitFor(findDialog, 8000, 200, shouldCancel))) fail('내구도 복구 확인 창이 열리지 않았습니다');
     let kind = step.kind;
     let count = step.count;
-    if (kind === 'advanced' && (!optionCount('advanced') || option('advanced')?.disabled)) {
-      kind = 'normal'; count = 5;   // 고급 쇠망치가 없거나 못 쓰면 같은 양을 쇠망치로
+    let noAdvanced = false;
+    // r56: 종류 버튼(토글)은 고급 쇠망치를 가지고 있을 때만 나온다. 없으면 쇠망치뿐이다.
+    const toggles = !!(option('normal') || option('advanced'));
+    if (kind === 'advanced' && (!toggles || !optionCount('advanced') || option('advanced')?.disabled)) {
+      kind = 'normal'; count = 5; noAdvanced = true;   // 고급 쇠망치가 없거나 못 쓰면 같은 양을 쇠망치로
     }
-    const available = optionCount(kind);
-    if (!option(kind) || available === null) { await cancel(); fail('쇠망치 종류를 찾지 못했습니다'); }
-    if (available < count) { await cancel(); fail(`${kind === 'advanced' ? '고급 쇠망치' : '쇠망치'}가 ${available}개뿐이라 ${count}개를 쓸 수 없습니다`); }
+    const heldText = (findDialog()?.textContent || '').match(/사용 수량:\s*[\d,]+개\s*\(보유\s*([\d,]+)개/);
+    // r58: 고급 쇠망치가 없을 때 쇠망치 수량 막대는 2개 이상 가지고 있어야 나온다(번들 Blacksmith-CyJQ3Mtc: m>1).
+    // 막대도 토글도 없으면 쇠망치는 1개 이하다(0인지 1인지 화면으로는 모름).
+    const oneOrNone = !toggles && !heldText && !findDialog()?.querySelector('input[type="range"]') &&
+      /쇠망치 1개가 소모됩니다/.test(findDialog()?.textContent || '');
+    let available = toggles ? optionCount(kind) : (heldText ? Number(heldText[1].replace(/,/g, '')) : null);
+    if (toggles && !option(kind) && option(kind === 'advanced' ? 'normal' : 'advanced')) available = 0;
+    else if (toggles && (!option(kind) || available === null)) { await cancel(); fail('쇠망치 종류를 찾지 못했습니다'); }
+    const short = available !== null ? available < count : (oneOrNone && count > 1);
+    if (short) {
+      // r58: 모자라면 쓰지 않는다(창을 취소하고 알린다). 사냥은 호출한 쪽이 그대로 한다.
+      await cancel();
+      const name = kind === 'advanced' ? '고급 쇠망치' : '쇠망치';
+      const have = available !== null ? `${available}개` : '1개 이하';
+      return { shortage: { kind, available, count,
+        text: `${noAdvanced ? '고급 쇠망치 없음 · ' : ''}${name} ${have}(필요 ${count}개)라 올리지 못했습니다` } };
+    }
     // 쇠망치 종류 버튼은 MUI 토글이라 실제 마우스 이벤트로 누르고 aria-pressed로 확인한다(core.js dispatchRealClick 주석).
-    for (let attempt = 0; attempt < 3 && option(kind)?.getAttribute('aria-pressed') !== 'true'; attempt++) {
+    for (let attempt = 0; toggles && attempt < 3 && option(kind)?.getAttribute('aria-pressed') !== 'true'; attempt++) {
       Core.dispatchRealClick(option(kind));
       await Core.humanDelay(400, 700);
     }
-    if (option(kind)?.getAttribute('aria-pressed') !== 'true') { await cancel(); fail('쇠망치 종류를 고르지 못했습니다'); }
+    if (toggles && option(kind)?.getAttribute('aria-pressed') !== 'true') { await cancel(); fail('쇠망치 종류를 고르지 못했습니다'); }
     if (kind === 'normal') {
       const range = findDialog()?.querySelector('input[type="range"]');
-      if (!range) { await cancel(); fail('쇠망치 수량 칸을 찾지 못했습니다'); }
-      if (!(Number(range.max) >= 1)) { await cancel(); return 0; }   // "한도까지 0개": 복구 한도
-      count = Math.min(count, Number(range.max));   // "한도까지 N개"
+      // r56: 수량 막대는 쓸 수 있는 수량이 2개 이상일 때만 나온다. 없으면 이 창에서는 1개뿐이다.
+      if (!range && !toggles && available === null && !/쇠망치 1개가 소모됩니다/.test(findDialog()?.textContent || '')) {
+        await cancel(); fail('쇠망치 수량 칸을 찾지 못했습니다');
+      }
+      if (!range) count = 1;
+      else if (!(Number(range.max) >= 1)) { await cancel(); return 0; }   // "한도까지 0개": 복구 한도
+      else count = Math.min(count, Number(range.max));   // "한도까지 N개"
       // 10/26 미나 실측: 값 설정 + input/change 이벤트로 "사용 수량: 2개"·"2,000 증가"가 반영됐다.
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(range, String(count));
-      range.dispatchEvent(new Event('input', { bubbles: true }));
-      range.dispatchEvent(new Event('change', { bubbles: true }));
-      if (!(await Core.waitFor(() => new RegExp(`사용 수량:\\s*${count}개`).test(findDialog()?.textContent || ''), 4000, 200, shouldCancel))) {
-        await cancel(); fail(`쇠망치 수량을 ${count}개로 맞추지 못했습니다`);
+      if (range) {
+        setter.call(range, String(count));
+        range.dispatchEvent(new Event('input', { bubbles: true }));
+        range.dispatchEvent(new Event('change', { bubbles: true }));
+        if (!(await Core.waitFor(() => new RegExp(`사용 수량:\\s*${count}개`).test(findDialog()?.textContent || ''), 4000, 200, shouldCancel))) {
+          await cancel(); fail(`쇠망치 수량을 ${count}개로 맞추지 못했습니다`);
+        }
       }
     }
     const added = kind === 'advanced' ? 5000 : count * 1000;
@@ -14316,12 +15035,28 @@
     const confirm = [...(findDialog()?.querySelectorAll('button') || [])].find((b) => b.textContent.trim() === '확인' && !b.disabled);
     if (!confirm) { await cancel(); fail('복구 확인 버튼이 없습니다'); }
     const usedCount = kind === 'advanced' ? 1 : count;
-    const held = optionCount(kind);
+    const held = toggles ? optionCount(kind) : available;
     confirm.click();
     if (!(await Core.waitFor(() => (findDialog() ? null : true), 8000, 200))) fail('복구 확인 창이 닫히지 않았습니다');
+    // r56: 2개 이상이면 "내구도 복구 재확인" 창이 뜬다. 같은 종류·수량·증가량일 때만 "사용"을 누른다.
+    const hammerName = kind === 'advanced' ? '고급 쇠망치' : '쇠망치';
+    // 재확인 창이 없으면(예전 화면, 1개) 그대로 간다: 뒤에서 최대 내구도가 실제로 올랐는지 확인한다.
+    const again = await Core.waitFor(findReconfirm, usedCount > 1 ? 5000 : 800, 200, shouldCancel);
+    if (again) {
+      const text = again.textContent || '';
+      if (!text.includes(`${hammerName} ${usedCount}개`) || !text.includes(`${added.toLocaleString('en-US')} 증가`)) {
+        await cancel(); fail(`복구 재확인 창의 내용이 ${hammerName} ${usedCount}개 · ${added} 증가와 다릅니다`);
+      }
+      await Core.humanDelay(700, 900);
+      const use = [...again.querySelectorAll('button')].find((b) => b.textContent.trim() === '사용' && !b.disabled);
+      if (!use) { await cancel(); fail('복구 재확인 창의 "사용" 버튼이 없습니다'); }
+      use.click();
+      if (!(await Core.waitFor(() => (findReconfirm() ? null : true), 8000, 200))) fail('복구 재확인 창이 닫히지 않았습니다');
+    }
     // 2026-11-18(r9, 사용자 "뭘 사용했는지 왜 로그에 안 남겨"): 무엇을 몇 개 썼는지 남긴다(보유 = 복구 창 표시).
     Core.logItemAction('autohunt', { stage: '장비 내구도 복구', item: kind === 'advanced' ? '고급 쇠망치' : '쇠망치', quantity: usedCount,
       before: held, after: held !== null ? held - usedCount : null, extra: `최대 내구도 +${added.toLocaleString('ko-KR')} · 누른 뒤 보유는 계산값` });
+    this.lastHammerUsed = { kind, count: usedCount, uncertain: oneOrNone };
     return added;
   };
 
@@ -14329,6 +15064,7 @@
     const mod = this;
     mod.cycleCount = 0;
     mod.protectionVerificationPending = false;
+    mod.potionGoldShortEnded = null;
 
     // ⚠ 사용자 요청(2026-08): 프리셋/속성(필요시 속성돌 소모)부터 맞추고 나서
     // 행동력을 확인하던 순서를 반대로 바꾼다. 이미 행동력이 기준 이하로
@@ -23071,7 +23807,8 @@
       if (dialogs.length === 1 && dialogs[0] === dialog) return null;
       if (dialogs.length !== 2 || dialogs[0] !== dialog) return false;
       const warning = dialogs[1];
-      if (warning.querySelector('h2')?.textContent?.trim() !== '⚠️ 칠색 등급 재부여 확인') return false;
+      // 2026-12-08: the game dropped the "⚠️ " prefix from this title (bundle Refinery-BLxGAKF7); accept both.
+      if (warning.querySelector('h2')?.textContent?.trim().replace(/^⚠️\s*/, '') !== '칠색 등급 재부여 확인') return false;
       const paragraphs = [...warning.querySelectorAll('p')].map(el => el.textContent.replace(/\s+/g, ' ').trim());
       if (paragraphs.join(' ') !== '재부여 대상에 칠색 등급이 포함되어 있습니다. 칠색 등급은 최고 해방 등급입니다. 재부여 시 등급이 하락할 수 있습니다. 그럼에도 정말로 재부여하시겠습니까?') return false;
       const buttons = [...warning.querySelectorAll('button')];
@@ -23084,13 +23821,20 @@
       const deadline = Date.now() + 10000;
       let confirmed = false;
       let confirmedButton = null;
+      let confirmedWarning = null;
       while (Date.now() < deadline && !Core.isRunCancelled(this.id, runId)) {
         await Core.sleep(200);
         if (Core.isRunCancelled(this.id, runId)) return null;
         const next = this.readSnapshot();
         if (!next || next.dialog !== dialog || next.identity.name !== identity.name || next.identity.detail !== identity.detail || next.identity.type !== identity.type) return null;
         const warning = this.pendingRainbowWarning(dialog);
-        if (warning === false) return null;
+        if (warning === false) {
+          // 2026-12-08: after "재부여 진행" the game sets open=false, so the same warning stays in the DOM for its
+          // fade-out with the button disabled. Only that exact, already-confirmed warning may be waited out.
+          const shown = [...(document.querySelectorAll?.('[role="dialog"],[role="alertdialog"]') || [])];
+          if (confirmed && shown.length === 2 && shown[0] === dialog && shown[1] === confirmedWarning) continue;
+          return null;
+        }
         if (next.tickets > previousTickets || next.tickets < previousTickets - 1) return null;
         if (next.mode === 'result' && next.candidate.length && next.tickets === previousTickets - 1 && warning === null) return next;
         if (confirmed && warning && warning !== confirmedButton) return null;
@@ -23099,6 +23843,9 @@
               !this.sameCandidate(next.candidate, candidate) || pending.mode !== 'result' ||
               !candidate.some(row => row.locked !== true && row.grade === '칠색') ||
               this.matchingCandidate(candidate, validTargets)) return null;
+          // 2026-12-08: "재부여 진행" is now a ChargingButton (aria-disabled + data-charging, click ignored for
+          // 500 ms after the warning opens). Wait until it is ready instead of clicking a dead button once.
+          if (!this.buttonReady(warning)) continue;
           // Recheck after the warning appeared. This confirmation belongs only to this paid attempt.
           const current = this.readSnapshot();
           if (Core.isRunCancelled(this.id, runId) || !current || current.dialog !== dialog ||
@@ -23108,6 +23855,7 @@
               this.pendingRainbowWarning(dialog) !== warning) return null;
           confirmed = true;
           confirmedButton = warning;
+          confirmedWarning = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')][1] || null;
           Core.log(this.id, `칠색 재부여 확인: ${candidate.map(row => `${row.grade} ${row.option}`).join(' / ')}은(는) 목표와 불일치하여 진행합니다.`);
           warning.click();
         }
@@ -23538,11 +24286,13 @@
         Core.moduleResults[moduleId] = {
           ok: false,
           message: e && e.message ? e.message : String(e),
+          code: (e && e.code) || null,   // r67: 일일 단계가 코드로 경고/사건을 가른다
           at: Date.now(),
         };
         if (!Core.isRunCancelled(moduleId, runId)) {
           Core.log(moduleId, `처리되지 않은 오류: ${e && e.message ? e.message : String(e)}`);
-          Core.showBanner(moduleId, `처리되지 않은 오류로 정지했습니다: ${e && e.message ? e.message : String(e)}`, false);
+          // r69: 일일 실행 중에는 띠를 띄우지 않는다(상단 메뉴를 가려 다음 단계가 메뉴를 못 찾았다). 결과는 일일 보고에 남는다.
+          if (!Core.dailyActive) Core.showBanner(moduleId, `처리되지 않은 오류로 정지했습니다: ${e && e.message ? e.message : String(e)}`, false);
           // ⚠ 버그 수정(2026-08): notifyStopped/notifyCompleted와 동일한
           // 이유로, 일일 매크로 실행 중에는 하위 모듈 개별 오류 소리를
           // 억제한다(최종 소리는 일일 종료 처리에서 한 번만 울림).
@@ -27857,6 +28607,29 @@
       !b.disabled && b.getAttribute('aria-disabled') !== 'true');
     return buttons.length === 1 ? buttons[0] : null;
   };
+  // r67 (12/07 수면양말): 상점이 카드 목록으로 바뀜 - Core.findShopItemRow·dialogAsksToBuy와 같은 규칙(보스 엔진은 별도 IIFE).
+  M.findShopItemRow = (itemName) => {
+    const oldRow = M.queryAll('tr').find((tr) => M.hasExactItemNameIn(tr, itemName) &&
+      [...tr.querySelectorAll('button')].some((b) => b.textContent.trim() === '구매') && M.isVisible(tr));
+    if (oldRow) return oldRow;
+    const isShopBuy = (b) => / 구매$/.test(M.normalizeItemName(b.getAttribute('aria-label') || ''));
+    const buttons = M.queryAll('button').filter((b) => M.isVisible(b) && b.textContent.trim() === '구매' &&
+      M.normalizeItemName(b.getAttribute('aria-label') || '') === M.normalizeItemName(`${itemName} 구매`));
+    if (buttons.length !== 1) return null;
+    for (let node = buttons[0].parentElement; node; node = node.parentElement) {
+      if ([...node.querySelectorAll('button')].filter(isShopBuy).length !== 1) return null;
+      if (M.hasExactItemNameIn(node, itemName)) return node;
+    }
+    return null;
+  };
+  M.dialogAsksToBuy = (dialog, itemName) => {
+    if (!dialog || typeof dialog.querySelectorAll !== 'function') return false;
+    const pattern = /^(.+?)\s*(?:을|를|을\(를\))\s*구매하시겠습니까\??$/;
+    return [...dialog.querySelectorAll('*')].some((el) => {
+      const match = pattern.exec(M.normalizeItemName(el.textContent));
+      return !!match && M.sameItemName(match[1], itemName);
+    });
+  };
   M.dialogAsksToUse = (dialog, itemName) => {
     if (!dialog || typeof dialog.querySelectorAll !== 'function') return false;
     const pattern = /^(.+?)\s*(?:을|를|을\(를\))\s*사용하시겠습니까\??$/;
@@ -28064,8 +28837,17 @@
           button.getAttribute('aria-label') === '프리셋 패널 닫기'
         )
     ) || null;
-    if (b) b.click();
-    return !!b;
+    if (b) {
+      b.click();
+      return true;
+    }
+    // r65 (12/07 돈땃쥐미 09:18): 게임 창 폭이 md(900px) 미만이면 프리셋이 옆 패널이 아니라 창(제목 "프리셋",
+    // 탭 프리셋(구)/종합/프리셋)으로 열리고 "프리셋 패널 닫기" 버튼이 없다 — 그 창만 Escape로 닫는다.
+    const tab = M.findBossPresetPanelTab();
+    const dialog = tab && tab.closest('[role="dialog"]');
+    if (!dialog || !M.isVisible(dialog)) return false;
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    return true;
   };
   M.isBossPresetPanelOpen = () =>
     M.isBossPresetPanelReady() || !!M.findBossPresetPanelTab();
@@ -30183,17 +30965,12 @@
 
     // 2026-11-18(r9): 행은 이름이 정확히 그 돌인 행만(포함 일치 금지), 확정은 "아이템 구매 확인" 창 안에 그 돌 이름이
     // 적힌 창의 "구매" 하나만 누른다(예전: "구매"가 있는 아무 열린 창).
-    const row = await M.waitFor(
-      () => M.queryAll('tr').find(
-        (tr) =>
-          M.hasExactItemNameIn(tr, stoneName) &&
-          [...tr.querySelectorAll('button')].some((b) => b.textContent.trim() === '구매') &&
-          M.isVisible(tr)
-      ) || null,
-      8000,
-      250
-    );
-    if (!row) throw new Error(`상점 "기타" 탭에서 "${stoneName}"을 찾지 못했습니다.`);
+    const row = await M.waitFor(() => M.findShopItemRow(stoneName), 8000, 250);
+    if (!row) {
+      const error = new Error(`상점 "기타" 탭에서 "${stoneName}"을 찾지 못했습니다(사지 않음).`);
+      error.code = 'ELEMENT_STONE_NOT_IN_SHOP';   // r67: 일일 보스 단계가 경고로 넘긴다
+      throw error;
+    }
     const buyBtn = M.findOnlyButtonIn(row, '구매');
     if (!buyBtn) throw new Error(`"${stoneName}" 행의 "구매" 버튼을 하나로 확정하지 못했습니다(구매하지 않음).`);
     await M.humanPause(500, 900);
@@ -30202,7 +30979,7 @@
 
     let buyDialog = null;
     const findBuyConfirm = () => {
-      buyDialog = M.findItemDialog('아이템 구매 확인', (d) => M.hasExactItemNameIn(d, stoneName));
+      buyDialog = M.findItemDialog('아이템 구매 확인', (d) => M.hasExactItemNameIn(d, stoneName) || M.dialogAsksToBuy(d, stoneName));
       return buyDialog ? M.findOnlyButtonIn(buyDialog, '구매') : null;
     };
     const confirmBtn = await M.waitFor(findBuyConfirm, 6000);
@@ -30227,7 +31004,7 @@
     if (!(await M.clickConfirmSettled(findBuyConfirm))) {
       throw new Error(`"${stoneName}" 구매 확인 버튼이 누르기 직전에 사라졌습니다(구매하지 않음).`);
     }
-    if (!(await M.waitFor(() => (M.findItemDialog('아이템 구매 확인', (d) => M.hasExactItemNameIn(d, stoneName)) ? null : true), 6000, 200))) {
+    if (!(await M.waitFor(() => (M.findItemDialog('아이템 구매 확인', (d) => M.hasExactItemNameIn(d, stoneName) || M.dialogAsksToBuy(d, stoneName)) ? null : true), 6000, 200))) {
       throw new Error(`"${stoneName}" 구매 확인창이 닫히지 않았습니다 - 산 것을 확인하지 못해 멈춥니다.`);
     }
     await M.humanPause(1000, 1600);
@@ -30387,10 +31164,14 @@
     }
     await M.humanPause(700, 1200);
     M.throwIfStopped();
+    const knownAlerts = new Set(M.queryAll('[role="alert"]'));
     if (!(await M.clickConfirmSettled(findUseConfirm))) {
       throw new Error(`"${stoneName}" 사용 확인 버튼이 누르기 직전에 사라졌습니다(누르지 않음).`);
     }
     await M.humanPause(1200, 1800);
+    // r65: 게임이 확정 뒤 띄운 알림 문구(수량이 그대로일 때 이유를 알기 위해)
+    const notice = M.queryAll('[role="alert"]').filter((a) => !knownAlerts.has(a) && M.isVisible(a))
+      .map((a) => String(a.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' / ').slice(0, 200);
     if (!(await M.waitFor(() => (stoneDialog() ? null : true), 6000, 250))) {
       throw new Error(`"${stoneName}" 확인을 누른 뒤에도 확인창이 닫히지 않았습니다 - 다시 누르지 않고 멈춥니다.`);
     }
@@ -30398,7 +31179,11 @@
     await M.waitFor(() => { countAfter = M.visibleCardItemCount(stoneName); return countAfter !== null && countAfter !== totalBefore ? true : null; }, 4000, 250);
     M.logItemAction({ stage: '보스 속성 맞추기', item: stoneName, quantity: 1, before: totalBefore, after: countAfter });
     if (countAfter !== null && countAfter === totalBefore) {
-      throw new Error(`"${stoneName}" 확인을 누른 뒤에도 보유 수량이 그대로입니다(${totalBefore}) - 쓴 것을 확인하지 못해 멈춥니다.`);
+      // r65 (12/07 쫀떡 06:50·06:51): 클릭과 사용 요청은 정상이었지만 게임이 돌을 쓰지 않았다(수량·속성 그대로).
+      // 다시 눌러도 같으므로 Daily는 이 코드를 보고 보스 단계를 경고로 넘긴다(사건·관문 멈춤 없음).
+      const error = new Error(`"${stoneName}" 확인을 누른 뒤에도 보유 수량이 그대로입니다(${totalBefore}) · 게임 알림: ${notice || '없음'} - 쓴 것을 확인하지 못해 멈춥니다.`);
+      error.code = 'ELEMENT_STONE_NOT_APPLIED';
+      throw error;
     }
     return true;
   };
