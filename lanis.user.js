@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         lanis
 // @namespace    lanis
-// @version      1.16.193-stable
+// @version      1.16.194-stable
 // @description  성장 기능은 현재 게임 탭에서 사용자가 하나씩 직접 호출하고, 전투/일일 기능과 실행 권한을 분리한 통합 패널.
 // @match        https://lanis.me/*
 // @noframes
@@ -1709,19 +1709,36 @@
     return used;
   };
 
-  // 장비용 기름 재고(카드형): 모자라면 광산용 기름 조합은 카드형에서 아직 막혀 있어 경고로 멈춘다(조합하지 않음).
+  // 장비용 기름 재고(카드형). r75 (12/08 06:13 룰루비데: 기름 0/1로 자동사냥·일일 전투가 멈춤): 모자라면 표 화면과 같은
+  // 대장간 조합소의 "광산용 기름" 전용 레시피(Core.craftEquipmentOilFromMiningOil, 조합소는 11/29 뒤에도 표 구조 - 12/02 일일 조합
+  // 정상)로 최대 제작한 뒤 카드형 인벤토리에서 다시 센다.
   Core.ensureEquipmentOilStockOnCards = async function (requiredCount, moduleId, shouldCancel = Core.defaultShouldCancel) {
     const name = Core.EQUIPMENT_OIL_NAME;
-    await Core.openCardInventoryConsumables(name, shouldCancel);
-    const card = await Core.walkInventoryCardPages(() => {
-      const cards = Core.visibleInventoryCards().filter((c) => Core.inventoryCardItemName(c) === name);
-      if (cards.length > 1) throw Core.cardUseStop(`"${name}" 카드가 한 쪽에 ${cards.length}개라 하나로 정하지 못했습니다`);
-      return cards[0] || null;
-    }, name, shouldCancel);
-    const count = card ? Core.inventoryCardCount(card) : 0;
-    if (count === null) throw Core.cardUseStop(`"${name}" 카드의 보유 수량을 읽지 못했습니다`);
+    const readCount = async () => {
+      await Core.openCardInventoryConsumables(name, shouldCancel);
+      const card = await Core.walkInventoryCardPages(() => {
+        const cards = Core.visibleInventoryCards().filter((c) => Core.inventoryCardItemName(c) === name);
+        if (cards.length > 1) throw Core.cardUseStop(`"${name}" 카드가 한 쪽에 ${cards.length}개라 하나로 정하지 못했습니다`);
+        return cards[0] || null;
+      }, name, shouldCancel);
+      const count = card ? Core.inventoryCardCount(card) : 0;
+      if (count === null) throw Core.cardUseStop(`"${name}" 카드의 보유 수량을 읽지 못했습니다`);
+      return count;
+    };
+    const count = await readCount();
     if (count >= requiredCount) return true;
-    throw Core.cardUseStop(`"${name}"이 ${count}/${requiredCount}개로 모자랍니다 - 카드형 화면의 광산용 기름 조합은 아직 막혀 있어 조합하지 않습니다`);
+    Core.log(moduleId, `장비용 기름 부족(${count}/${requiredCount}, 카드형) → 광산용 기름 3개 전용 레시피 최대 제작`);
+    await Core.craftEquipmentOilFromMiningOil(moduleId, shouldCancel);
+    if (shouldCancel && shouldCancel()) return false;
+    // r76 (12/08 07:52 룰루비데: 21개 제작 뒤 대장간 화면에서 소모품 탭을 찾다 멈춤): 인벤토리로 돌아가서 센다.
+    if (!(await Core.isCardInventory(shouldCancel))) throw Core.cardUseStop(`"${name}" 제작 뒤 돌아간 인벤토리가 카드형인지 확인하지 못했습니다`);
+    const after = await readCount();
+    if (after < requiredCount) {
+      const error = new Error(`장비용 기름 제작 후에도 필요 수량(${requiredCount}개)을 채우지 못했습니다(${count} → ${after}).`);
+      error.inventoryLayoutStop = false;
+      throw error;
+    }
+    return true;
   };
 
   Core.useEquipmentOilOnceOnCards = async function (category, moduleId, shouldCancel = Core.defaultShouldCancel) {
