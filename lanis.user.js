@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         lanis
 // @namespace    lanis
-// @version      1.16.194-stable
+// @version      1.16.197-stable
 // @description  성장 기능은 현재 게임 탭에서 사용자가 하나씩 직접 호출하고, 전투/일일 기능과 실행 권한을 분리한 통합 패널.
 // @match        https://lanis.me/*
 // @noframes
@@ -2028,13 +2028,9 @@
     let bought = 0;
     for (let i = 0; i < maxCount; i++) {
       // 2026-11-18(r9): 행은 이름이 정확히 itemName인 행만(포함 일치 금지), 확인창은 그 이름이 적힌 창만 받는다.
-      const findRow = () =>
-        Core.gameElements('tr').find(
-          (tr) =>
-            Core.rowHasExactItemName(tr, itemName) &&
-            [...tr.querySelectorAll('button')].some((b) => b.textContent.trim() === '구매') &&
-            Core.isElementVisible(tr)
-        ) || null;
+      // r79 (12/09 08:19 달빛뱁새 사건 3번): 상점이 카드 목록으로 바뀐 뒤(r67) 이 표(tr) 검색만 남아 있어 포션을 못 찾았다.
+      // 돌 구매와 같은 Core.findShopItemRow(예전 표 행, 없으면 aria-label "<이름> 구매" 카드)를 쓴다.
+      const findRow = () => Core.findShopItemRow(itemName);
       const row = await Core.waitFor(findRow, 8000, 250);
       if (!row) throw new Error(`상점 "기타" 탭에서 "${itemName}"을 찾지 못했습니다.`);
       // 2026-12-05 r60 (돈땃쥐미 07:58): 은행 7,695,601G < 초대형 할인가 8,500,000G에서 행의 "구매"가 하나로
@@ -2055,7 +2051,8 @@
       }
 
       const dialog = await Core.waitFor(
-        () => Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, itemName)),
+        // r79: 카드 상점의 확인창은 이름을 "초대형 HP포션을 구매하시겠습니까?" 문장 안에만 적는다(12/09 08:25 실화면).
+        () => Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, itemName) || Core.dialogAsksToBuy(d, itemName)),
         6000, 250
       );
       if (!dialog) throw new Error(`"${itemName}" 이름이 적힌 구매 확인창을 찾지 못했습니다(구매하지 않음).`);
@@ -2079,6 +2076,10 @@
       if (!confirmBtn) throw new Error(`"${itemName}" 구매 확인창의 "구매" 버튼을 하나로 확정하지 못했습니다(구매하지 않음).`);
       if (!(await Core.safeClick(() => confirmBtn, { beforeMin: 600, beforeMax: 1100, afterMin: 900, afterMax: 1400 }))) {
         throw new Error(`"${itemName}" 구매를 확정하지 못했습니다.`);
+      }
+      // r79: 다음 카드 "구매"를 누르기 전에 그 확인창이 닫혔는지 본다(돌 구매와 같은 확인).
+      if (!(await Core.waitFor(() => (Core.findItemDialog('아이템 구매 확인', (d) => Core.rowHasExactItemName(d, itemName) || Core.dialogAsksToBuy(d, itemName)) ? null : true), 6000, 200))) {
+        throw new Error(`"${itemName}" 구매 확인창이 닫히지 않았습니다 - 산 것을 확인하지 못해 멈춥니다.`);
       }
       bought++;
       Core.log(moduleId, `"${itemName}" ${bought}/${maxCount}개 구매 완료`);
@@ -5043,7 +5044,12 @@
   const WINTER_COIN_PER_USE = 50;
   const WINTER_SHOP_MAX_PER_BUY = 99;
   // 사는 순서(사용자 선택). limit: 이 실행에서 사는 최대 개수(null = 게임 한도·코인이 허락하는 만큼).
+  // r78 (사용자 TG 12/09 05:07 "눈꽃코인으로는 제작증폭제. 보석. 이후에 교본 사게 해"): 12/09 05:1x 수면양말 실화면 겨울 상점 카드
+  //   "제작 증폭제 x1 · 50 눈꽃 코인 · 구매 0/10", "보석 x300 · 100 눈꽃 코인 · 구매 0/5", "숙련 교본 상자 x1 · 30 눈꽃 코인"(한도 없음).
+  //   앞 품목은 카드의 남은 한도까지 사고, 남은 코인은 다음 품목으로 넘긴다.
   const WINTER_SHOP_PLAN = Object.freeze([
+    Object.freeze({ name: '제작 증폭제', cost: 50, itemQuantity: 1, limit: null }),
+    Object.freeze({ name: '보석', cost: 100, itemQuantity: 300, limit: null }),
     Object.freeze({ name: '숙련 교본 상자', cost: 30, itemQuantity: 1, limit: null }),
   ]);
   Modules.preseason.WINTER_SHOP_PLAN = WINTER_SHOP_PLAN;
@@ -23566,6 +23572,66 @@
     return { used, done: false };
   };
 
+  // r77 (12/06 미나·12/07 앙마: 카드형이라 금화 주머니 정리가 시작부터 멈춤): 카드형 인벤토리에서 금화 주머니·대형 금화 주머니를 쓴다.
+  // 소모품 탭 "전체"에서 이름이 정확히 같은 카드의 "<이름> 사용" 버튼 → 공용 수량 창("아이템 사용 확인", <strong>이름</strong>,
+  // 수량 칸 기본값 = 한 번 최대, 패치 전 주머니 창도 같은 수량 창이었다) → 창에 보인 수량 q(1 ≤ q ≤ 보유)와 같은 "<q>개 사용"/
+  // "사용"만 누르고, 같은 카드(data-item-id)가 정확히 q개 줄었는지 확인한다. 모르는 창은 취소하고 멈춘다(아무것도 쓰지 않음).
+  Modules.inventorycleanup.usePouchesOnCards = async function (shouldCancel) {
+    const purpose = '금화 주머니';
+    const used = {};
+    for (let i = 0; i < 200; i++) {
+      if (shouldCancel()) return { used, done: false };
+      await Core.openCardInventoryConsumables(purpose, shouldCancel);
+      const target = await Core.walkInventoryCardPages(() => {
+        for (const card of Core.visibleInventoryCards()) {
+          const name = Core.inventoryCardItemName(card);
+          if (!INVENTORY_CLEANUP_POUCHES.includes(name)) continue;
+          const use = Core.cardUseButtonOf(card, name);
+          if (use.error) throw Core.cardUseStop(`"${name}" 카드의 사용 버튼을 하나로 확정하지 못했습니다`);
+          if (!use.enabled) continue;
+          const count = Core.inventoryCardCount(card);
+          const itemId = card.getAttribute('data-item-id');
+          if (count === null || count < 1 || !itemId) throw Core.cardUseStop(`"${name}" 카드의 보유 수량을 읽지 못했습니다`);
+          return { button: use.button, name, count, itemId };
+        }
+        return null;
+      }, purpose, shouldCancel);
+      if (!target) return { used, done: true };
+      if (!(await Core.safeClick(target.button, { beforeMin: 500, beforeMax: 900, shouldCancel }))) {
+        throw Core.cardUseStop(`"${target.name}" 사용 버튼이 누르기 직전에 사라졌습니다`);
+      }
+      const dialog = await Core.waitFor(() => Core.findItemUseDialogFor(target.name), 6000, 200, shouldCancel);
+      if (!dialog) {
+        await Core.cancelOnlyOpenDialog();
+        throw Core.cardUseStop(`"${target.name}"을 묻는 "아이템 사용 확인" 창을 찾지 못했습니다`);
+      }
+      const quantity = Core.dialogQuantity(dialog);
+      const confirmNow = () => {
+        const d = Core.findItemUseDialogFor(target.name);
+        return d && Core.dialogQuantity(d) === quantity ? Core.findUseConfirmButton(d, quantity) : null;
+      };
+      if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > target.count || !confirmNow()) {
+        const cancel = Core.findOnlyButtonIn(dialog, '취소');
+        if (cancel) await Core.safeClick(cancel, { beforeMin: 300, beforeMax: 600 });
+        throw Core.cardUseStop(`"${target.name}" 확인창 수량(${quantity === null ? '?' : quantity}, 보유 ${target.count}) 또는 "사용" 버튼을 확정하지 못했습니다`);
+      }
+      if (!(await Core.safeClick(confirmNow, { beforeMin: 500, beforeMax: 900, afterMin: 800, afterMax: 1300, shouldCancel }))) {
+        await Core.cancelOnlyOpenDialog();
+        throw Core.cardUseStop(`"${target.name}" 확정 직전에 정지했거나 창·수량이 바뀌었습니다`);
+      }
+      if (!(await Core.waitFor(() => (Core.findItemUseDialogFor(target.name) ? null : true), 8000, 200))) {
+        throw new Error(`"${target.name}" 사용 뒤 확인창이 닫히지 않았습니다(다시 누르지 않음).`);
+      }
+      const after = await Core.cardCountAfterUse(target.itemId, purpose, shouldCancel, target.count);
+      if (after !== target.count - quantity) {
+        throw new Error(`"${target.name}" 사용 뒤 수량이 ${quantity}개 줄지 않았습니다(${target.count} → ${after === null ? '?' : after}, 다시 누르지 않음).`);
+      }
+      used[target.name] = (used[target.name] || 0) + quantity;
+      Core.logItemAction(INVENTORY_CLEANUP_MODULE, { stage: '금화 주머니 정리', item: target.name, quantity, before: target.count, after });
+    }
+    return { used, done: false };
+  };
+
   // 2026-11-30 r38(미니세션): 인벤토리가 예전 표 화면인지 먼저 본다. 카드형(11/29 패치)이거나 확인하지 못하면 증표 교환
   // (대장간)까지 포함해 아무 단계도 시작하지 않는다 — 주머니를 못 쓰는데 증표만 바꾸는 것은 의미가 없고 대장간도 바뀌었을 수 있다.
   // 멈춘 이유(문구)를 돌려준다. 표 화면이면 null.
@@ -23652,7 +23718,11 @@
     };
     const start = await stage('시작 은행 확인', () => this.readStatus(shouldCancel));
     if (shouldCancel()) return stopped;
-    const layoutStop = await this.inventoryLayoutStop(shouldCancel);
+    // r77: 카드형이면 주머니는 카드 화면에서 쓴다(증표 교환은 대장간이라 그대로). 표 화면·확인 못 함은 예전대로.
+    let cards = false;
+    try { cards = (await Core.isCardInventory(shouldCancel)) === true; } catch (_) { cards = false; }
+    if (shouldCancel()) return stopped;
+    const layoutStop = cards ? null : await this.inventoryLayoutStop(shouldCancel);
     if (shouldCancel()) return stopped;
     if (layoutStop) {
       report.warnings.push(layoutStop);
@@ -23663,7 +23733,7 @@
     }
     report.tokens = await stage('증표 교환', () => this.balanceTokens(shouldCancel));
     if (shouldCancel()) return stopped;
-    report.pouches = await stage('주머니', () => this.usePouches(shouldCancel));
+    report.pouches = await stage('주머니', () => (cards ? this.usePouchesOnCards(shouldCancel) : this.usePouches(shouldCancel)));
     if (shouldCancel()) return stopped;
     const end = await stage('끝 은행 확인', () => this.readStatus(shouldCancel));
     const bankOf = (read) => (Number.isSafeInteger(read?.gold?.bank) ? read.gold.bank : null);
